@@ -171,23 +171,40 @@ print(json.dumps(result, indent=2, ensure_ascii=False))
 raise SystemExit(0 if result["pressure_transfer_accepted"] else 1)
 PY
 
-mkdir -- "$transfer"
+payload="$work/transfer_payload"
+mkdir -- "$payload" "$transfer"
 archive="sector_fixed_${SLURM_JOB_ID}.tar.gz"
 find "$work" -type f \( -name input.json -o -name diagnostic.json -o -name input_shape.npy \
     -o -name driver.log -o -name mesh_probe.json -o -name probe.log.checkMesh -o -path '*/out/nos6_held.*' -o -path '*/out/nos6_held_config.json' \
     -o -path '*/case/log.*' -o -path '*/postProcessing/forces/*' \
     -o -path "*/postProcessing/surfacePressure/$iterations/*" \
     -o -path "*/postProcessing/cut/$iterations/*" \) -print0 |
-    tar --null -T - -czf "$transfer/$archive"
+    tar --null -T - -czf "$payload/$archive"
 
-cd "$transfer"
-gzip -t "$archive"
-if (( $(wc -c < "$archive") > 32000000 )); then
-    split -b 32000000 -d -a 3 "$archive" "$archive.part"
-    sha256sum "$archive".part[0-9][0-9][0-9] > SHA256SUMS.txt
-    printf 'Transfer all parts and SHA256SUMS.txt from %s/\n' "$transfer"
+write_bundle() {
+    local item=$1 checksum=$2 bundle=$3
+    ( cd "$payload" && sha256sum "$item" > "$checksum" )
+    tar -C "$payload" -cf "$transfer/$bundle.partial" -- "$item" "$checksum"
+    mv -- "$transfer/$bundle.partial" "$transfer/$bundle"
+    rm -- "$payload/$checksum"
+}
+
+gzip -t "$payload/$archive"
+bundle_prefix="sector_fixed_${SLURM_JOB_ID}_transfer"
+part_bytes=32000000
+if (( $(wc -c < "$payload/$archive") > part_bytes )); then
+    split -b "$part_bytes" -d -a 3 "$payload/$archive" "$payload/$archive.part"
+    for part_path in "$payload/$archive".part[0-9][0-9][0-9]; do
+        part=${part_path##*/}
+        suffix=${part##*.}
+        write_bundle "$part" "SHA256SUMS.$suffix.txt" "$bundle_prefix.$suffix.tar"
+        rm -- "$part_path"
+    done
+    printf 'Transfer each .tar file from %s/\n' "$transfer"
 else
-    sha256sum "$archive" > SHA256SUMS.txt
-    printf 'Transfer %s/%s and SHA256SUMS.txt\n' "$transfer" "$archive"
+    write_bundle "$archive" SHA256SUMS.txt "$bundle_prefix.tar"
+    printf 'Transfer %s/%s.tar\n' "$transfer" "$bundle_prefix"
 fi
+rm -- "$payload/$archive"
+rmdir -- "$payload"
 exit "$status"
