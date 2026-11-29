@@ -187,6 +187,9 @@ class Cases:
             write_json(path, signature)
         self.count = sum(item.is_dir() for item in self.directory.iterdir())
 
+    def command_for(self, actuation, passes):
+        return fixed_angle_command(self.args.angle, actuation, self.args.seed, passes)
+
     def __call__(self, actuation):
         angle = self.args.angle
         work = self.directory / case_name(actuation, angle)
@@ -228,8 +231,7 @@ class Cases:
             if completed >= self.args.max_passes:
                 write_json(record, {"status": "pass_limit_unresolved", "sample": None})
                 return None
-            args = fixed_angle_command(angle, actuation, self.args.seed,
-                                       passes=min(self.args.max_passes, max(12, completed + 2)))
+            args = self.command_for(actuation, min(self.args.max_passes, max(12, completed + 2)))
             args.append(f"--shape-tol={self.args.shape_tol}")
             if completed >= 6:
                 args.append("--all-passes")
