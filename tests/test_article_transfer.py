@@ -1,6 +1,6 @@
 """Transport integrity, evidence selection, and sensitivity controls; synthetic fixtures only."""
 from pathlib import Path
-import contextlib,io,json,os,runpy,sys,tempfile,unittest
+import contextlib,io,json,os,runpy,sys,tempfile,unittest,zipfile
 
 CODE=Path(__file__).resolve().parents[1];sys.path.insert(0,str(CODE/'coupled'))
 import article_data as a
@@ -58,6 +58,30 @@ class TransferTests(unittest.TestCase):
             p=root/'mail'/r['parts'][0]['name'];b=p.read_bytes();p.write_bytes(bytes([b[0]^1])+b[1:])
             with self.assertRaises(ValueError):a.restore(root/'mail/transfer_index.json',root/'restored')
             self.assertFalse((root/'restored').exists())
+
+    def test_one_mail_archive_contains_complete_set_and_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);series,work=self.fixture(root)
+            put(work/'out/transport_fixture.npz',os.urandom(2*1024**2+12000))
+            r=self.collect(series,root/'mail',part_mib=1)
+            put(root/'mail/mesh_export_00/huge_unused.vtk',b'not for outer archive')
+            with contextlib.redirect_stdout(io.StringIO()):target=a.mail_archive(root/'mail')
+            with zipfile.ZipFile(target) as z:
+                self.assertEqual(z.namelist(),['transfer_index.json']+[p['name'] for p in r['parts']])
+                self.assertIsNone(z.testzip());z.extractall(root/'received')
+            with contextlib.redirect_stdout(io.StringIO()):a.restore(root/'received/transfer_index.json',root/'restored')
+            self.assertTrue((root/'restored/RESTORE_VERIFIED.json').exists())
+            with self.assertRaises(FileExistsError):a.mail_archive(root/'mail')
+
+    def test_mail_archive_refuses_corrupt_or_incomplete_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);series,_=self.fixture(root);r=self.collect(series,root/'mail')
+            put(root/'mail/INCOMPLETE','not complete')
+            with self.assertRaises(ValueError):a.mail_archive(root/'mail')
+            (root/'mail/INCOMPLETE').unlink()
+            part=root/'mail'/r['parts'][0]['name'];part.write_bytes(b'corrupt')
+            with self.assertRaises(ValueError):a.mail_archive(root/'mail')
+            self.assertFalse((root/'mail/article_all.zip').exists())
 
     def test_existing_output_and_source_nested_output_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

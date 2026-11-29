@@ -4,7 +4,7 @@ No solver execution, rendering, full volume fields, polyMesh, or STL transfer.
 Optional cuts use postProcess and the separately built mesh statistics utility.
 """
 from pathlib import Path, PurePosixPath
-import argparse, gzip, hashlib, io, json, math, os, re, shutil, subprocess, tarfile
+import argparse, gzip, hashlib, io, json, math, os, re, shutil, subprocess, tarfile, zipfile
 from datetime import datetime, timezone
 
 NUMERIC={'.json','.csv','.npy','.npz','.dat','.vtp','.vtk','.txt'}
@@ -211,6 +211,36 @@ def collect(roots,output,angles=(0,15,30,40,45,50),part_mib=30,cuts=False,stats_
     print(f'Missing/provenance notices: {len(notes)}; see transfer_index.json',flush=True)
     return index
 
+def mail_archive(folder):
+    """Wrap the complete verified transfer set in ONE file, without raw export workspaces."""
+    folder=Path(folder).resolve()
+    if (folder/'INCOMPLETE').exists():raise ValueError('Collection is incomplete')
+    index_path=folder/'transfer_index.json'
+    index=json.loads(index_path.read_text(encoding='utf-8'))
+    members=[index_path];total=hashlib.sha256()
+    for item in index['parts']:
+        name=item['name']
+        if Path(name).name!=name or '/' in name or '\\' in name:raise ValueError('Unsafe part name')
+        p=folder/name
+        if p.is_symlink() or p.stat().st_size!=item['bytes'] or digest(p)!=item['sha256']:
+            raise ValueError('Part digest or size mismatch: '+name)
+        with p.open('rb') as stream:
+            for block in iter(lambda:stream.read(1048576),b''):total.update(block)
+        members.append(p)
+    if not index['parts'] or total.hexdigest()!=index['archive_sha256']:
+        raise ValueError('Combined archive digest mismatch')
+    target=folder/'article_all.zip'
+    # Inner tar.gz is already compressed. Store its parts without recompressing.
+    with zipfile.ZipFile(target,'x',compression=zipfile.ZIP_STORED,allowZip64=True) as z:
+        for p in members:z.write(p,p.name)
+    with zipfile.ZipFile(target) as z:
+        if z.testzip() is not None:raise ValueError('ZIP integrity check failed')
+    size=target.stat().st_size
+    print(f'Transfer ONE file: {target} ({size/1024**2:.2f} MiB; SHA256 {digest(target)})',flush=True)
+    if size>35*1024**2:
+        print('NOTICE: Complete archive exceeds 35 MiB. Check the actual mail limit; no files were dropped. A larger complete set requires a larger transfer channel.',flush=True)
+    return target
+
 def restore(index_path,output):
     index_path=Path(index_path).resolve();output=Path(output).resolve();index=json.loads(index_path.read_text(encoding='utf-8'))
     if index.get('format')!='article-data-v1':raise ValueError('Unknown transfer index')
@@ -248,8 +278,10 @@ def main():
     p.add_argument('--angles',default='0,15,30,40,45,50');p.add_argument('--part-mib',type=float,default=30)
     p.add_argument('--cuts',action='store_true');p.add_argument('--stats-exe',type=Path)
     p=sub.add_parser('restore');p.add_argument('index_path');p.add_argument('output')
+    p=sub.add_parser('mail');p.add_argument('folder')
     a=vars(parser.parse_args());action=a.pop('action')
     if action=='collect':a['angles']=tuple(map(int,a['angles'].split(',')));collect(**a)
+    elif action=='mail':mail_archive(**a)
     else:restore(**a)
 
 if __name__=='__main__':main()

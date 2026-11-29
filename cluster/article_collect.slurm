@@ -21,3 +21,4 @@ export TMPDIR="$BUILD/tmp"
 mkdir -p "$TMPDIR"
 wmake "$BUILD" > "$BUILD/build_articleMeshStats.log" 2>&1
 "$P" "$B/coupled/article_data.py" collect "$@" --output "$B/run/article_transfer/${SLURM_JOB_ID:?}" --part-mib 30 --cuts --stats-exe "$FOAM_USER_APPBIN/nos6ArticleMeshStats"
+"$P" "$B/coupled/article_data.py" mail "$B/run/article_transfer/${SLURM_JOB_ID:?}"
