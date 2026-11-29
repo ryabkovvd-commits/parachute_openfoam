@@ -1,0 +1,3 @@
+articleMeshStats.C
+
+EXE = $(FOAM_USER_APPBIN)/nos6ArticleMeshStats
