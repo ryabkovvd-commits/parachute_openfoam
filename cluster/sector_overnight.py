@@ -1,6 +1,7 @@
 """Independent overnight batches for the fixed-angle line-control study."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import product
 import os
@@ -11,7 +12,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
 
-from sector_campaign import BACKGROUND_FACTOR, FRONT, REAR, SEARCH_ANGLE, digest, result_files, stage_rules
+from sector_campaign import BACKGROUND_FACTOR, FRONT, REAR, SEARCH_ANGLE, digest, stage_rules
 from sector_optimize import (
     Actuation, CASE_RANKS, Cases, NEUTRAL, ROOT, SLURM_WORKERS, WIDTHS, case_name,
     command_record, fixed_angle_command, measure, read_json, single_sector_commands, write_json,
@@ -131,24 +132,93 @@ def run(root, options, job):
         write_json(path, report)
 
 
+RAW_DATA_ON_CLUSTER = (
+    "Volume CFD fields and mesh",
+    "VTK flow sections and pressure surfaces",
+    "Per-iteration force and moment histories",
+    "Full OpenFOAM solver logs and structural frame sequences",
+)
+
+
+def summary_files(root, job):
+    files = set(root.glob("*.json")) | set(root.glob("*.log"))
+    files.update(ROOT.glob(f"sectornight-{job}.out"))
+    failures = {}
+    for stage in root.glob("a*"):
+        files.update(stage.glob("*.json"))
+        for case in (stage / "cases").glob("*"):
+            if not case.is_dir():
+                continue
+            out = case / "out"
+            files.update(out.glob("nos6_held*"))
+            files.update(case.glob("sample.json"))
+            files.update(case.glob("driver.log"))
+            passes = [p for p in (case / "fields/nos6_held").glob("pass*")
+                      if p.is_dir() and p.name[4:].isdigit()]
+            if passes:
+                files.update(max(passes, key=lambda p: int(p.name[4:])).glob("input_shape.npy"))
+            if not (out / "nos6_held.done").is_file():
+                files.update((case / "case").glob("log.split"))
+                files.update((case / "case").glob("log.checkMesh*"))
+                files.update((case / "case/constant/polyMesh").glob("boundary"))
+                failures[case.relative_to(ROOT).as_posix()] = failure_details(case)
+    probe = ROOT / "run/wall_pair_mesh_probe" / job / "m1.5"
+    for pattern in ("*.json", "*.npy", "log.*", "boundary.*", "system/*Dict"):
+        files.update(probe.glob(pattern))
+    return sorted(p for p in files if p.is_file()), failures
+
+
+def failure_details(case):
+    result = {"status": "no_done_marker", "log_tails": {}}
+    for filename, count in (("log.snappyHexMesh", 140), ("log.simpleFoam", 35),
+                            ("log.reconstruct", 25), ("log.decomposePar", 25)):
+        path = case / "case" / filename
+        if path.is_file():
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                result["log_tails"][filename] = list(line.rstrip() for line in deque(stream, maxlen=count))
+    terminal = case / "out/nos6_held.failed"
+    if not terminal.is_file():
+        return result
+    try:
+        marker = read_json(terminal)
+        result.update(status="solver_failed", marker=marker)
+        error = marker["error"]
+        if "Unpaired fabric faces" in error or "Fabric pair areas/normals disagree" in error:
+            sys.path.insert(0, str(ROOT / "coupled"))
+            from check_surface_pairs import diagnose, pressure_folder
+            from vtp import faces_of
+            number = marker["last_completed_pass"] + 1
+            snapshot = pressure_folder(case, number, "nos6_held")
+            result["pressure_snapshot"] = snapshot.relative_to(case).as_posix()
+            result["pressure_pairs"] = diagnose(faces_of(snapshot / "master.vtp"),
+                                               faces_of(snapshot / "slave.vtp"))
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
+        result["diagnostic_error"] = str(error)
+    return result
+
+
 def pack(root, job):
-    destination = ROOT / f"sector_overnight_transfer_{job}"
-    destination.mkdir(exist_ok=True)
-    probes = ROOT / "run/wall_pair_mesh_probe" / job / "m1.5"
-    files = sorted(set(result_files(root)) | {p for p in root.glob("*.log") if p.is_file()}
-                   | {p for glob in ("*.json", "*.npy", "log.*", "boundary.*", "system/*Dict")
-                      for p in probes.glob(glob) if p.is_file()})
+    files, failures = summary_files(root, job)
     if not files:
         raise ValueError(f"No results at {root}")
+    destination = ROOT / f"sector_overnight_summary_{job}"
+    destination.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix=".overnight-", dir=destination) as temporary:
         tmp = Path(temporary)
-        archive = tmp / f"sector_overnight_{job}.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=3) as tar:
-            for path in files:
-                tar.add(path, arcname=path.relative_to(ROOT).as_posix(), recursive=False)
-        manifest = f"{digest(archive)}  {archive.name}\n"
+        archive = tmp / f"sector_overnight_{job}_summary.tar.gz"
+        diagnostics = tmp / "transfer_diagnostics.json"
+        write_json(diagnostics, failures)
+        diagnostics_name = (root / diagnostics.name).relative_to(ROOT).as_posix()
+        filenames = [p.relative_to(ROOT).as_posix() for p in files]
+        with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
+            for path, name in zip(files, filenames):
+                tar.add(path, arcname=name, recursive=False)
+            tar.add(diagnostics, arcname=diagnostics_name, recursive=False)
         index = tmp / "transfer_index.json"
-        write_json(index, {"job": job, "files": [p.relative_to(ROOT).as_posix() for p in files]})
+        write_json(index, {"job": job, "scope": "results and failure diagnostics",
+                           "files": [*filenames, diagnostics_name],
+                           "retained_only_on_cluster": RAW_DATA_ON_CLUSTER})
+        manifest = "".join(f"{digest(p)}  {p.name}\n" for p in (archive, index))
         full = tmp / "article_all.zip"
         with ZipFile(full, "w", compression=ZIP_STORED) as zipfile:
             zipfile.write(archive, archive.name)
@@ -162,7 +232,7 @@ def pack(root, job):
         full.replace(destination / full.name)
     print(f"{destination.relative_to(ROOT)}/article_all.zip: {size} bytes", flush=True)
     if size > MAIL_BYTES:
-        print("Above the 35 MB planning limit. Keep the complete ZIP and agree on the transfer method.",
+        print("Above the 35 MB planning limit. Keep the summary ZIP and agree on the transfer method.",
               flush=True)
 
 
@@ -170,7 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-root", type=Path, default=ROOT / "run/sector_campaign/9136")
     parser.add_argument("--max-passes", type=int, default=8)
-    parser.add_argument("--pack-only", metavar="JOB_ID")
+    parser.add_argument("--pack-only", metavar="JOB_ID|latest")
     parser.add_argument("--list", action="store_true")
     options = parser.parse_args()
     options.reference_root = options.reference_root.resolve()
@@ -181,6 +251,12 @@ def main():
         print("rear-six 2%, independent m1.5 mesh probe and conditional FSI")
         return
     job = options.pack_only or os.environ.get("SLURM_JOB_ID", "")
+    if job == "latest":
+        candidates = [p.name for p in NIGHT_ROOT.glob("*") if p.name.isdigit()
+                      and p.is_dir() and (p / "overnight.json").is_file()]
+        if not candidates:
+            parser.error("No previous overnight job was found")
+        job = max(candidates, key=int)
     if not job.isdigit() or options.max_passes < 6:
         parser.error("Expected a numeric Slurm job ID and at least six permitted passes")
     root = NIGHT_ROOT / job
