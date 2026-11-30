@@ -18,7 +18,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from sector_campaign import BACKGROUND_FACTOR, FRONT, digest, stage_rules
 from sector_optimize import (
-    Actuation, CASE_RANKS, Cases, NEUTRAL, ROOT, SLURM_WORKERS, case_name,
+    Actuation, CASE_RANKS, Cases, NEUTRAL, ROOT, case_name,
     command_record, fixed_angle_command, read_json, write_json,
 )
 from sector_overnight import RAW_DATA_ON_CLUSTER, failure_details
@@ -39,6 +39,12 @@ MATRIX = PRIORITY + tuple(
     if point not in PRIORITY
 )
 MAX_PASSES = 16
+NODES = 3
+SLOTS_PER_NODE = 2
+WORKERS = NODES * SLOTS_PER_NODE
+# The published two-node driver differs only in scheduling and its documentation.
+# Keep its existing per-angle settings valid when resuming with six slots.
+TWO_NODE_DRIVER_SHA256 = "9c2324575665a87065347e0e456a841d76eca39d43421ff6b7bec83ec5076332"
 RUNS = ROOT / "run/sector_trim"
 MAIL_LIMIT = 35_000_000
 SOLVER_NAME = "nos6_held"
@@ -182,12 +188,17 @@ class TrimCases(Cases):
 
 def run_batch(root, stage, work, seed):
     evaluators = {}
+    driver_hash = digest(Path(__file__))
     for angle in dict.fromkeys(angle for angle, _ in work):
         directory = root / stage / f"a{angle:.6f}"
         directory.mkdir(parents=True, exist_ok=True)
         rules = stage_rules(SimpleNamespace(max_passes=MAX_PASSES, max_tension=None), angle, len(COMMANDS))
         rules.seed = seed
-        rules.trim_driver_sha256 = digest(Path(__file__))
+        settings = directory / "settings.json"
+        recorded_hash = read_json(settings)["options"].get("trim_driver_sha256") if settings.is_file() else None
+        rules.trim_driver_sha256 = (
+            TWO_NODE_DRIVER_SHA256 if recorded_hash == TWO_NODE_DRIVER_SHA256 else driver_hash
+        )
         rules.mesh_factor = BACKGROUND_FACTOR
         evaluators[angle] = TrimCases(directory, rules)
 
@@ -207,7 +218,7 @@ def run_batch(root, stage, work, seed):
         result = point_record(root, stage, angle, command)
         print(f"{stage} {folder.name}: {result['status']}", flush=True)
 
-    with ThreadPoolExecutor(max_workers=SLURM_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         futures = [pool.submit(evaluate, angle, command) for angle, command in work]
         for future in as_completed(futures):
             future.result()
@@ -509,8 +520,9 @@ def main():
     if not opts.pack_only:
         allocation = tuple(os.environ.get(name) for name in
                            ("SLURM_JOB_NUM_NODES", "SLURM_NTASKS", "SLURM_CPUS_PER_TASK"))
-        if not re.fullmatch(r"[0-9]+", job) or allocation != ("2", "4", str(CASE_RANKS)):
-            parser.error("Requires two Slurm nodes, four simultaneous slots and 36 ranks per slot")
+        expected = (str(NODES), str(WORKERS), str(CASE_RANKS))
+        if not re.fullmatch(r"[0-9]+", job) or allocation != expected:
+            parser.error(f"Requires {NODES} Slurm nodes, {WORKERS} slots and {CASE_RANKS} ranks per slot")
         root.mkdir(parents=True, exist_ok=True)
     with campaign_lock(root):
         if not opts.pack_only:

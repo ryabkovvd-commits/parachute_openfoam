@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH -J sectortrim
 #SBATCH -p compute1
-#SBATCH --nodes=2
-#SBATCH --ntasks=4
+#SBATCH --nodes=3
+#SBATCH --ntasks=6
 #SBATCH --ntasks-per-node=2
 #SBATCH --cpus-per-task=36
 #SBATCH --threads-per-core=1
