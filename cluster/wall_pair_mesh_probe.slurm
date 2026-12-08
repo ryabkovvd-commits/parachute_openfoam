@@ -22,7 +22,7 @@ W="$B/run/wall_pair_mesh_probe/${SLURM_ARRAY_JOB_ID}/m$FACTOR"
 module load "${NOS6_OPENFOAM_MODULE:-openfoam/2212}"
 "$P" - "$SOURCE" "$W" "$FACTOR" <<'PY'
 from pathlib import Path
-import hashlib,json,re,shutil,sys
+import hashlib,json,os,re,shutil,sys
 source,work=map(Path,sys.argv[1:3]);factor=float(sys.argv[3])
 case=source/'case'
 failure=json.loads((source/'out/nos6_held.failed').read_text(encoding='utf-8'))
@@ -44,7 +44,11 @@ pattern=r'(\bhex\s*\([^)]*\)\s*)\((\d+)\s+(\d+)\s+(\d+)\)'
 hits=list(re.finditer(pattern,text))
 if len(hits)!=1:raise ValueError('Expected one background hex block')
 original=[int(hits[0][i]) for i in (2,3,4)]
-counts=[round(v*factor) for v in original]
+base_spec=os.environ.get('NOS6_PROBE_BASE_COUNTS')
+base_counts=list(map(int,base_spec.split(','))) if base_spec else original
+if len(base_counts)!=3 or min(base_counts)<=0:
+    raise ValueError('NOS6_PROBE_BASE_COUNTS requires three positive integers')
+counts=[round(v*factor) for v in base_counts]
 text=re.sub(pattern,lambda m:m[1]+'('+' '.join(map(str,counts))+')',text)
 block.write_text(text,encoding='utf-8')
 # No physical fields/functions are copied or evaluated in the mesh probe.
@@ -57,7 +61,7 @@ block.write_text(text,encoding='utf-8')
 shape=source/'fields/nos6_held'/f'pass{failed_pass:02d}'/'input_shape.npy'
 if shape.is_file():shutil.copyfile(shape,work/'input_shape.npy')
 record=dict(source_run=str(source),source_case=str(case),failed_pass=failed_pass,factor=factor,
-    source_block_counts=original,probe_block_counts=counts,
+    source_block_counts=original,reference_block_counts=base_counts,probe_block_counts=counts,
     source_stl_sha256=sha(needed[2]),copied_stl_sha256=sha(work/'constant/triSurface/canopy.stl'),
     source_snappy_sha256=sha(needed[1]),copied_snappy_sha256=sha(work/'system/snappyHexMeshDict'),
     source_shape_sha256=sha(shape) if shape.is_file() else None,

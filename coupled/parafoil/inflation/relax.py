@@ -103,6 +103,9 @@ class InflationResult:
     history: np.ndarray            # (k, 2) step and mean node movement
     other_applied_resultant: np.ndarray | None = None
     constraint_force: np.ndarray | None = None
+    #: Internal fabric-contact forces; None when the contact mode is disabled.
+    contact_force: np.ndarray | None = None
+    contact_diagnostics: dict | None = None
 
     @property
     def projected_ratio(self) -> float:
@@ -366,6 +369,7 @@ def inflate(
     drift_tolerance: float = 1e-9,
     record_every: int = 200,
     attitude_deg: float | None = None,
+    self_contact=None,
 ) -> InflationResult:
     """Relax the canopy to its shape under ``pressure``.
 
@@ -415,6 +419,11 @@ def inflate(
             seven degrees reported a *lower* residual than the same canopy
             stopped early at a tenth of a degree.
         record_every: How often to record progress, for plotting.
+        self_contact: Optional ContactOptions for experimental frictionless
+            fabric contact. Requires fixed node_force. This selects a separate
+            quasistatic energy solver; damping and drift_tolerance do not
+            control its optimization. Its force residual includes contact
+            reactions. Invalid initial contact geometry is rejected.
 
     Returns:
         An :class:`InflationResult`.  Check :attr:`~InflationResult.converged`
@@ -433,6 +442,13 @@ def inflate(
             )
         if not np.isfinite(node_force).all():
             raise ValueError('Non-finite structural loads')
+
+    if self_contact is not None:
+        if node_force is None:
+            raise ValueError('Self-contact equilibrium requires fixed nodal loads, not a follower pressure field')
+        from .contact_relax import inflate_contact
+        return inflate_contact(mesh,node_force,self_contact,tolerance=tolerance,max_steps=max_steps,
+            attitude_deg=attitude_deg,gravity=gravity,record_every=record_every)
 
     position = mesh.position.copy()
     velocity = np.zeros_like(position)

@@ -20,6 +20,9 @@ from parafoil.inflation.relax import _rod_tensions
 
 def stl_skirt(path, rings, gores, subdivision=12):
     """Recover original skirt nodes from the fixed triangle order of export_surface."""
+    gate = path.with_name("surface_gate.json")
+    if gate.is_file():
+        subdivision = json.loads(gate.read_text(encoding="utf-8"))["used_subdivision"]
     # Quad corner 3 is vertex 1 of the second triangle. It lies on the skirt.
     first = (rings * subdivision - 1) * gores * subdivision
     offsets = 6 * (first + np.arange(gores) * subdivision) + 4

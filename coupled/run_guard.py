@@ -34,7 +34,11 @@ def geometry_quality(mesh):
 def source_hashes(folder,patches):
     paths=['coupled.py','cs.py','vtp.py','run_guard.py','nos6_geometry.py','fabricU.txt','cordsFv.txt']
     paths += [name+'.py' for name in patches.split(',') if name]
-    paths += ['parafoil/inflation/'+name+'.py' for name in ['mesh','materials','relax','exchange','pressure','constraints']]
+    if {"nos6", "sector_pull"}.issubset(patches.split(",")):
+        paths.append("mesh_preflight.py")
+        paths.extend(path.relative_to(folder).as_posix()
+                     for path in (folder / "meshrepair").glob("*.py"))
+    paths += ['parafoil/inflation/'+name+'.py' for name in ['mesh','materials','relax','exchange','pressure','constraints','contact','contact_relax']]
     return {p:hashlib.sha256((folder/p).read_bytes()).hexdigest() for p in sorted(set(paths)) if (folder/p).is_file()}
 
 

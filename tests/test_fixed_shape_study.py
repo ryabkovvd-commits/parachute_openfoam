@@ -235,7 +235,14 @@ class FixedShapeTests(unittest.TestCase):
                 '--fixed-shape','--attitude=legacy','--mesh=1.25',
                 '--pressure-gradient=gauss','--turbulence-length=1.24',
                 '--turbulence-intensity=.01'],passes=1,seed=seed)
-            self.assertIn('range(0 if FIXED_SHAPE else CHUNKS)',source)
+            import ast
+            loop=next(node for node in ast.walk(ast.parse(source))if isinstance(node,ast.For)
+                and isinstance(node.iter,ast.Call)and isinstance(node.iter.func,ast.Name)
+                and node.iter.func.id=='range'and node.iter.args and isinstance(node.iter.args[0],ast.IfExp)
+                and isinstance(node.iter.args[0].test,ast.Name)and node.iter.args[0].test.id=='FIXED_SHAPE')
+            count=compile(ast.Expression(loop.iter.args[0]),'<relaxation-count>','eval')
+            self.assertEqual(eval(count,dict(FIXED_SHAPE=True,SELF_CONTACT=object(),CHUNKS=100)),0)
+            self.assertEqual(eval(count,dict(FIXED_SHAPE=False,SELF_CONTACT=None,CHUNKS=100)),100)
             self.assertIn('and not FIXED_SHAPE',source)
 
 

@@ -91,7 +91,7 @@ class PermeabilityTests(unittest.TestCase):
             scope=dict(FIXED_SHAPE=True,mesh=SimpleNamespace(position=original.copy()),previous=original.copy(),
                        load=np.ones((2,3)),HOLD=30,HOLDER=False,CHUNKS=9,CHUNK=1,np=np,
                        sane=lambda mesh:True,inflate=forbidden,set_attitude=forbidden,aitken_factor=forbidden,
-                       last_residual=None,omega=.5)
+                       last_residual=None,omega=.5,SELF_CONTACT=None,contact_model=None)
             exec(compile('for step in [1]:\n'+source[start:end],'frozen-block','exec'),scope)
             np.testing.assert_array_equal(scope['mesh'].position,original)
             self.assertEqual(scope['omega'],0.)

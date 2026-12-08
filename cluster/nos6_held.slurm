@@ -28,6 +28,10 @@ mkdir -p "$W/pics"
 cd "$W"
 opts=(--patch=nos6)
 if [ -n "${1:-}" ]; then opts=(--patch=nos6,cords --cord-mm="$1"); fi
+if [ -n "${NOS6_SELF_CONTACT_GAP:-}" ]; then
+    opts+=(--self-contact="$NOS6_SELF_CONTACT_GAP" --attitude=inner
+           --contact-iterations="${NOS6_CONTACT_ITERATIONS:-8000}")
+fi
 ret=0
 "$P" "$B/coupled/cs.py" nos6_held 0 0 2000 12 \
     "${opts[@]}" --угол="$A" --полотнищ="$G" --шаг="$S" --сдвиг=0.02 \

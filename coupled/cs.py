@@ -437,10 +437,76 @@ if FLAG.get("--load") == "rings":
 sub('say(f"диагонали: ', 'for _m in MODE:\n    say(_m)\nsay(f"диагонали: ')
 
 # --patch=имя[,имя] -- дополнительные правки из coupled/имя.py (например, mks3)
-for _name in filter(None, FLAG.get("--patch", "").split(",")):
+patches = FLAG.get("--patch", "").split(",")
+sector_mesh_guard = {"nos6", "sector_pull"}.issubset(patches)
+for _name in filter(None, patches):
+    if sector_mesh_guard and _name == "sector_recovery_mesh":
+        continue  # The common strict guard supersedes the older recovery-only gate.
     if not _name.isidentifier() or not (HERE / f"{_name}.py").is_file():
         sys.exit(f'cs.py: required patch module is missing: {_name}')
     exec(compile((HERE / f"{_name}.py").read_text(encoding="utf-8"), _name + ".py", "exec"))
+
+if sector_mesh_guard:
+    from shlex import quote
+
+    guard_command = " ".join((quote(sys.executable), "-B", quote(str(HERE / "mesh_preflight.py"))))
+    mesh_guard = "{MESH_GUARD_COMMAND}"
+    mesh_gate = mesh_guard + ' --audit "$KEEP_ROOT" || exit 21'
+    native_build = mesh_guard + ' --build-and-repair "$KEEP_ROOT" || exit 21'
+    if "--mesh-from" in FLAG:
+        sub("checkMesh > log.checkMesh.fixed 2>&1 || exit 12",
+            mesh_guard + ' --repair-existing "$KEEP_ROOT" || exit 21')
+        sub("log.checkMesh.fixed | head -1", "log.checkMesh.recovery | head -1")
+    else:
+        sub('blockMesh                               > log.blockMesh 2>&1     || exit 11\n'
+            'snappyHexMesh -overwrite                > log.snappyHexMesh 2>&1 || exit 12',
+            native_build)
+        sub('splitMeshRegions -largestOnly -overwrite > log.split 2>&1        || exit 15\n', "")
+    mesh_only_build = mesh_guard + ' --build-and-repair {quote(str(FIELDS/NAME/"mesh_only"))} || exit 21'
+    sub('blockMesh                > log.blockMesh 2>&1     || exit 11\n'
+        'snappyHexMesh -overwrite > log.snappyHexMesh 2>&1 || exit 12', mesh_only_build)
+    src = src.replace("log.snappyHexMesh | tail -1", "log.checkMesh.recovery | head -1")
+    sub('cp 1/polyMesh/points constant/polyMesh/points\n',
+        'cp 1/polyMesh/points constant/polyMesh/points\n' + mesh_gate.replace("exit 21", "exit 16") + '\n')
+    sub("import vtp\n", "import vtp\nfrom mesh_preflight import prepare_surface\n"
+        f"MESH_GUARD_COMMAND = {guard_command!r}\n")
+    export = ('    export_closed_surface(mesh, CASE / "constant" / "triSurface" / "canopy.stl",\n'
+              '                   subdivide=12)\n')
+    first = src.index(export)
+    second = src.index(export, first + len(export))
+    def guarded_export(folder):
+        return ('    prepare_surface(mesh, CASE / "constant/triSurface/canopy.stl",\n'
+                f'                    {folder}, subdivide=12)\n')
+    src = (src[:first] + guarded_export('FIELDS / NAME / "mesh_only"') +
+           src[first + len(export):second] + guarded_export('FIELDS / NAME / f"pass{step:02d}"') +
+           src[second + len(export):])
+    mesh_only_path = next(row for row in src.splitlines() if row.strip().startswith("path = Path(")
+                          and "mesh_only.sh" in row)
+    sub(mesh_only_path, '    path = Path("mesh_only.sh").resolve()')
+    tail = src.splitlines()
+    start = next(i for i,row in enumerate(tail) if "tr -d" in row and "mesh_only.sh" in row)
+    tail[start-1:start+2] = ['        ["bash", str(path)],']
+    src = "\n".join(tail) + "\n"
+    sub("    mesh_shape = mesh.position.copy() if not code else None\n",
+        '    if code == 0 and how != "morph":\n'
+        '        repair_report = FIELDS / NAME / f"pass{step:02d}" / "mesh_repair.json"\n'
+        '        if repair_report.is_file():\n'
+        '            method = json.loads(repair_report.read_text(encoding="utf-8"))\n'
+        '            if method["mode"] == "imported":\n'
+        '                how = "imported_repaired" if method["accepted"] == "local_tetrahedra" else "imported"\n'
+        '            else:\n'
+        '                how = {"initial": "snappy", "delayed_baffle": "snappy_delayed_baffle",\n'
+        '                       "gmsh": "gmsh", "local_tetrahedra": "gmsh_repaired"}[method["accepted"]]\n'
+        '    mesh_shape = mesh.position.copy() if not code else None\n')
+    sub("    if code or folder is None:\n",
+        '    if code == 21:\n'
+        '        status = FIELDS / NAME / f"pass{step:02d}" / "mesh_gate.json"\n'
+        '        reason = json.loads(status.read_text(encoding="utf-8")).get("error") if status.is_file() else None\n'
+        '        raise RuntimeError(f"Mesh rejected before CFD (code 21): {reason or status}")\n'
+        '    if code or folder is None:\n')
+    sub('18: "reconstructPar",19: "архивирование"}',
+        '18: "reconstructPar",19: "архивирование",21: "предварительная проверка сетки"}')
+    MODE.append("Секторный расчёт: проверка и ограниченный автоматический ремонт сетки до CFD.")
 
 if '--shape-tol' in FLAG:
     line('SHIFT_TOL = ', f'SHIFT_TOL = {shape_tol!r}')

@@ -97,6 +97,18 @@ if ATTITUDE not in {'legacy','inner'} or (ATTITUDE=='inner' and (HOLD is None or
     raise ValueError('--attitude=inner requires a deformable held-angle case')
 if ATTITUDE=='inner' and ('--holder' in FLAGS or '--держатель' in FLAGS):
     raise ValueError('Do not combine inner kinematic constraint with holder reaction')
+SELF_CONTACT = None
+if '--self-contact' in FLAGS:
+    from parafoil.inflation.contact import ContactOptions, SelfContact, intersection_pairs
+    if HOLD is None or ATTITUDE!='inner' or FIXED_SHAPE:
+        raise ValueError('--self-contact requires a deformable held-angle case and --attitude=inner')
+    _contact_gap=float(FLAGS['--self-contact'] or '0.0001')
+    SELF_CONTACT=ContactOptions(gap=_contact_gap,
+        band=float(FLAGS.get('--contact-band',str(5*_contact_gap))),
+        stiffness=float(FLAGS['--contact-stiffness'])if '--contact-stiffness' in FLAGS else None,
+        max_iterations=int(FLAGS.get('--contact-iterations','8000')))
+elif any(k in FLAGS for k in ['--contact-band','--contact-stiffness','--contact-iterations']):
+    raise ValueError('Contact settings require --self-contact')
 CX_TOL = float(FLAGS.get('--cx-tol',.003))
 TURBULENCE_LENGTH = float(FLAGS.get('--turbulence-length',1.24))
 TURBULENCE_INTENSITY = float(FLAGS.get('--turbulence-intensity',.01))
@@ -862,6 +874,11 @@ last_load = None
 mesh_shape = None
 for step in range(len(history) + 1, PASSES + 1):
     started = time.time()
+    contact_model = (SelfContact(mesh.position,mesh.quads,SELF_CONTACT,
+                     float(np.median((mesh.stiffness/mesh.rest_length)[mesh.stiffness>0])))if SELF_CONTACT is not None else None)
+    if SELF_CONTACT is not None:
+        say(f"Самоконтакт без трения: зазор {SELF_CONTACT.gap*1000:g} мм; "
+            f"полоса активации {SELF_CONTACT.band*1000:g} мм; максимум {SELF_CONTACT.max_iterations} итераций")
     export_surface(mesh, CASE / "constant" / "triSurface" / "canopy.stl",
                    subdivide=12)
     write_fields(f"({V * ONSET[0]:.6f} {V * ONSET[1]:.6f} {V * ONSET[2]:.6f})")
@@ -913,10 +930,10 @@ for step in range(len(history) + 1, PASSES + 1):
 
     relaxed = FIXED_SHAPE
     applied = attitude_reaction(mesh, load) if HOLD is not None and HOLDER else load
-    for _ in range(0 if FIXED_SHAPE else CHUNKS):
+    for _ in range(0 if FIXED_SHAPE else (1 if SELF_CONTACT is not None else CHUNKS)):
         result = inflate(mesh, node_force=applied, damping=0.98, tolerance=2e-3,
                          drift_tolerance=1e-8, max_steps=CHUNK,
-                         attitude_deg=HOLD if ATTITUDE=='inner' else None)
+                         attitude_deg=HOLD if ATTITUDE=='inner' else None,self_contact=SELF_CONTACT)
         if result.converged:
             relaxed = True
             break
@@ -925,7 +942,8 @@ for step in range(len(history) + 1, PASSES + 1):
         # уходит недорелаксированное состояние.  Замер показал, что при
         # наклоне 40 градусов этого не хватает: за 400 тысяч шагов форма не
         # сходится, а до равновесия ей ещё далеко.
-        say(f"      !! форма не сошлась за {CHUNKS * CHUNK:,} шагов")
+        limit=SELF_CONTACT.max_iterations if SELF_CONTACT is not None else CHUNKS*CHUNK
+        say(f"      !! форма не сошлась за {limit:,} шагов")
     if not sane(mesh):
         raise ValueError(f'Pass {step}: invalid or collapsed structural geometry')
 
@@ -939,11 +957,24 @@ for step in range(len(history) + 1, PASSES + 1):
         settled = set_attitude(settled, HOLD, mesh.confluence[0])
     residual = settled - previous
     omega = 0.0 if FIXED_SHAPE else aitken_factor(residual, last_residual, omega)
+    contact_outer_fraction=1.0
+    if contact_model is not None:
+        contact_outer_fraction=contact_model.safe_fraction(previous,omega*residual)
+        if contact_outer_fraction<1.0:
+            omega*=.9*contact_outer_fraction
     mesh.position = previous + omega * residual
     if HOLD is not None and not FIXED_SHAPE:
         # Смесь двух форм с одинаковым привесом сама привес почти держит,
         # но линейная смесь поворотов точной не бывает -- поправляем.
         mesh.position = set_attitude(mesh.position, HOLD, mesh.confluence[0])
+    if contact_model is not None:
+        contact_model.energy_force(mesh.position)
+        if len(intersection_pairs(mesh.position,contact_model.triangles)):
+            raise ValueError('Outer relaxation produced an intersecting contact surface; result rejected')
+        atomic_json(OUT/f'contact_pass{step:02d}.json',result.contact_diagnostics)
+        info=result.contact_diagnostics
+        say(f"Самоконтакт: активных пар {info['active_features']}; "
+            f"невязка с контактными силами {result.residual:.3e}; {info['status']}")
     last_residual = residual
 
     now = tilt_of(mesh.position)
@@ -973,6 +1004,8 @@ for step in range(len(history) + 1, PASSES + 1):
         "attitude_mode": ATTITUDE,"shape_tolerance": SHIFT_TOL,
         "turbulence_length_m": TURBULENCE_LENGTH,"turbulence_intensity": TURBULENCE_INTENSITY,
         "inner_residual": None if FIXED_SHAPE else float(result.residual),
+        "self_contact": None if SELF_CONTACT is None else result.contact_diagnostics,
+        "contact_outer_fraction": contact_outer_fraction,
         "inner_constraint_resultant_N": inner_reaction,
         "status_scope": "outer coupling criteria, not full CFD/grid convergence",
         **cfd_validation,
@@ -1080,6 +1113,6 @@ if history:
             why.append(f"наклон {last['dtilt']:+.2f}° и момент "
                        f"{last['moment']:,.0f} Н·м")
         if not last.get("relaxed", True):
-            why.append(f"форма не дошла до равновесия за {CHUNKS * CHUNK:,} "
+            why.append(f"форма не дошла до равновесия за {(SELF_CONTACT.max_iterations if SELF_CONTACT is not None else CHUNKS * CHUNK):,} "
                        f"шагов релаксации")
         say("  !! НЕ СОШЁЛСЯ: " + "; ".join(why or ["причина не определена"]))
