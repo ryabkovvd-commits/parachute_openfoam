@@ -1,0 +1,219 @@
+{
+  "reference_conditions": {
+    "S0_m2": 6.0,
+    "D0_m": 2.763953195770684,
+    "V_ref_ms": 30.0,
+    "rho_kgm3": 1.225,
+    "q_Pa": 551.25,
+    "qS0_N": 3307.5,
+    "qS0D0_Nm": 9141.775195011538
+  },
+  "row_counts": {
+    "8928_article": 11,
+    "nosarev_1976_fig32": 11,
+    "9126_pilot": 5,
+    "9136_pilot_m125": 3,
+    "9138_sector_trim": 80,
+    "9218_sector_recover": 36
+  },
+  "archive_checks": {
+    "9136": {
+      "file": "sector_campaign_9136.tar.gz",
+      "bytes": 15098662,
+      "sha256": "fea221a93c1a78b4a0621a10b08c5e540ad2132faa600b6ee704359ef8c89b55",
+      "sha256_verified": true
+    },
+    "9138": {
+      "recorded_archive_sha256": "1dc38d7b1596625b4d421e0f83dbf5645a010724b9b51bd5c04e116910af3842",
+      "root_article_all_zip_current_sha256": "a8ca76a97e1db7e090f2d33069362731b510ff1c52c6bd6686ea3dee16d7624d",
+      "root_zip_matches_9138": false,
+      "neutral_trial_zero_deg": 48.51239279207664,
+      "status_counts": {
+        "accepted": 32,
+        "pairing_failed": 35,
+        "pass_limit_unresolved": 12,
+        "simpleFoam_failed": 1
+      }
+    },
+    "9218": {
+      "outer_zip": "sector_recover_summary_9218\\article_all.zip",
+      "outer_zip_bytes": 1712128,
+      "inner_tar_sha256": "f9f456331327c072d793c113f557f86e1b55263dbbfad703a8a1bea3f0aed5f2",
+      "sha256_verified": true,
+      "status_counts": {
+        "mesh_gate_failed": 29,
+        "pass_limit_unresolved": 3,
+        "accepted": 4
+      },
+      "mesh_gate_face_diffs": {
+        "before=0,after=6": 21,
+        "before=0,after=12": 5,
+        "before=0,after=22": 1,
+        "before=0,after=18": 1,
+        "before=0,after=-6": 1
+      }
+    }
+  },
+  "combined_80pt_matrix": {
+    "totals": {
+      "accepted_m1.25": 32,
+      "accepted_m1.5": 4,
+      "mesh_gate_failed_m1.5": 29,
+      "pass_limit_m1.25": 12,
+      "pass_limit_m1.5": 3
+    },
+    "by_angle_deg": {
+      "0": {
+        "accepted_m1.25": 16
+      },
+      "35": {
+        "accepted_m1.25": 10,
+        "accepted_m1.5": 2,
+        "mesh_gate_failed_m1.5": 4
+      },
+      "40": {
+        "accepted_m1.25": 6,
+        "pass_limit_m1.25": 3,
+        "mesh_gate_failed_m1.5": 4,
+        "pass_limit_m1.5": 1,
+        "accepted_m1.5": 2
+      },
+      "45": {
+        "pass_limit_m1.25": 3,
+        "mesh_gate_failed_m1.5": 13
+      },
+      "50": {
+        "pass_limit_m1.25": 6,
+        "mesh_gate_failed_m1.5": 8,
+        "pass_limit_m1.5": 2
+      }
+    }
+  },
+  "gmsh_failure_suite": {
+    "total_failed_shapes_tested": 64,
+    "by_job": {
+      "9138": 35,
+      "9218": 29
+    },
+    "final_mesh_status": {
+      "paired_smoothed_s2": 57,
+      "blocked_original_surface_self_intersection": 5,
+      "paired_original_s1": 2
+    },
+    "recovered_fraction": 0.9219,
+    "blocked_self_intersection_cases": [
+      {
+        "job": "9138",
+        "case": "f0_0000_r3_0200_a50.000000",
+        "failed_pass": 10,
+        "orig_crossings": "2",
+        "smooth_crossings": "5"
+      },
+      {
+        "job": "9138",
+        "case": "f6_0300_r0_0000_a50.000000",
+        "failed_pass": 7,
+        "orig_crossings": "2",
+        "smooth_crossings": "6"
+      },
+      {
+        "job": "9138",
+        "case": "f6_0400_r0_0000_a50.000000",
+        "failed_pass": 6,
+        "orig_crossings": "2",
+        "smooth_crossings": "4"
+      },
+      {
+        "job": "9218",
+        "case": "f6_0300_r0_0000_a50.000000",
+        "failed_pass": 2,
+        "orig_crossings": "2",
+        "smooth_crossings": "4"
+      },
+      {
+        "job": "9218",
+        "case": "f6_0400_r0_0000_a50.000000",
+        "failed_pass": 1,
+        "orig_crossings": "2",
+        "smooth_crossings": "4"
+      }
+    ]
+  },
+  "mass_and_inertia": {
+    "S0_m2": 6.0,
+    "D0_m": 2.763953,
+    "relaxation_nodal_mass_kg": 1.1034,
+    "relaxation_mass_note": "Includes artificial 0.1*areal_density linear mass on every radial/annular rod for dynamic relaxation stability",
+    "physical_fabric_kg": 0.2238,
+    "physical_24_bands_kg": 0.3317,
+    "physical_24_lines_kg": 0.2653,
+    "physical_total_analytical_kg": 0.8208,
+    "physical_total_discretized_kg": 0.8207,
+    "shape_source": "sector_campaign_9136 a30 neutral pass06",
+    "skirt_height_above_coosh_m": 2.6579,
+    "pole_height_above_coosh_m": 3.4069,
+    "skirt_mean_diameter_m": 1.8411,
+    "canopy_geom_center_height_m": 3.0324,
+    "canopy_lines_cm_height_above_coosh_m": 2.5344,
+    "I_axial_canopy_lines_kgm2": 0.3736,
+    "I_transverse_cm_kgm2": 1.2625,
+    "I_transverse_coosh_kgm2": 6.5339,
+    "enclosed_air_volume_m3": 1.5362,
+    "enclosed_air_mass_rho1225_kg": 1.8819,
+    "equivalent_weight_at_30ms_alpha0_N": 2242.2,
+    "equivalent_mass_at_30ms_alpha0_kg": 228.6,
+    "equivalent_mass_at_30ms_alpha45_kg": 274.0
+  },
+  "turbulence_ratio_checks": {
+    "baseline_I1pct_Lt1.24m": 17092.1,
+    "target_I1pct_Lt0.0073m": 100.6,
+    "target_I0.25pct_Lt0.03m": 103.4,
+    "intermediate_I1pct_Lt0.03m": 413.5
+  },
+  "quadrant_azimuth_offset_deg": {
+    "front6": {
+      "lines": [
+        23,
+        24,
+        1,
+        2,
+        3,
+        4
+      ],
+      "mean_deg": 7.5
+    },
+    "left6": {
+      "lines": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "mean_deg": 97.5
+    },
+    "rear6": {
+      "lines": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "mean_deg": 187.5
+    },
+    "right6": {
+      "lines": [
+        17,
+        18,
+        19,
+        20,
+        21,
+        22
+      ],
+      "mean_deg": 277.5
+    }
+  }
+}
