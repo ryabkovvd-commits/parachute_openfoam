@@ -2,15 +2,15 @@
 #SBATCH -J w2aero
 #SBATCH -p compute1
 #SBATCH -N 1
-#SBATCH -n 36
+#SBATCH -n 72
 #SBATCH -t 2-00:00:00
-#SBATCH --array=0-19%4
+#SBATCH --array=0-19%3
 #SBATCH -o %x-%A_%a.out
 # Wave 2 (P0, Gaps G3 & G4): 20 coupled cases on m1.25 (~981k cells, 12 passes):
 #   0..9  : Wave 2A — intermediate angles 10 & 20 deg (neutral, front6 2/4%, rear6 2/4%)
 #   10..19: Wave 2B — lateral sector left6 (lines 5..10, phi~+97.5 deg) at 0,15,30,35,40 deg (2/4%)
-# Tip: run 2A first with `sbatch --array=0-9%4 cluster/wave2_6dof_aero_matrix.slurm`
-#      or 2B with       `sbatch --array=10-19%4 cluster/wave2_6dof_aero_matrix.slurm`
+# Tip: run 2A first with `sbatch --array=0-9%3 cluster/wave2_6dof_aero_matrix.slurm`
+#      or 2B with       `sbatch --array=10-19%3 cluster/wave2_6dof_aero_matrix.slurm`
 set -euo pipefail
 B=${SLURM_SUBMIT_DIR:?Submit from project root}
 test -f "$B/coupled/cs.py"

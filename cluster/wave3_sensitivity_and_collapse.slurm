@@ -2,9 +2,9 @@
 #SBATCH -J w3sens
 #SBATCH -p compute1
 #SBATCH -N 1
-#SBATCH -n 36
+#SBATCH -n 72
 #SBATCH -t 2-00:00:00
-#SBATCH --array=0-9%2
+#SBATCH --array=0-9%3
 #SBATCH -o %x-%A_%a.out
 # Wave 3 (P1, Gaps G5, G6, G7):
 #   0..3: inlet turbulence nu_t/nu ~ 100 at 30 & 40 deg (m1.25)

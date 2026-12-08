@@ -2,9 +2,9 @@
 #SBATCH -J w3breath
 #SBATCH -p compute1
 #SBATCH -N 1
-#SBATCH -n 36
+#SBATCH -n 72
 #SBATCH -t 2-00:00:00
-#SBATCH --array=0-1
+#SBATCH --array=0-1%3
 #SBATCH -o %x-%A_%a.out
 # Wave 3C (P1, Gap G8): Unsteady URANS breathing check (2.0 s ~ 18 periods of T~0.11 s)
 # at alpha = 0 & 15 deg (Nosarev 1976 Sh = VT/D0 ~ 1.17-1.22).

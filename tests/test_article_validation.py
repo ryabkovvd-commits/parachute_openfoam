@@ -321,6 +321,8 @@ class ArticleValidationWorkflowTests(unittest.TestCase):
             "cluster/nos6_wall_refine_m15.slurm",
             "cluster/nos6_collapse_boundary.slurm",
             "cluster/pack_article_validation.sh",
+            "cluster/submit_validation_chain.sh",
+            "cluster/run_all_validation.slurm",
         ]
         for rel in scripts:
             p = REPO / rel

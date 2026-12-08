@@ -2,7 +2,7 @@
 #SBATCH -J w1trim
 #SBATCH -p compute1
 #SBATCH -N 1
-#SBATCH -n 36
+#SBATCH -n 72
 #SBATCH -t 2-00:00:00
 #SBATCH --array=0-5%3
 #SBATCH -o %x-%A_%a.out

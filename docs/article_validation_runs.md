@@ -8,6 +8,32 @@
 export NOS6_PYTHON=/home/016/apps/dashboard/anaconda3/bin/python
 ```
 
+### Запуск одной командой `sbatch` (≤ 3 узла × 72 ядра + автоархив)
+
+Единый Slurm-массив `cluster/run_all_validation.slurm` (`#SBATCH --array=0-51%3`, `-N 1 -n 72`, `-t 2-00:00:00` на каждую задачу, `--signal=B:TERM@300`):
+
+```bash
+sbatch cluster/run_all_validation.slurm                  # ВСЕ 7 этапов (52 задачи, <= 3 x 72)
+sbatch --array=0-42%3 cluster/run_all_validation.slurm   # только Волна 1 (43 задачи)
+sbatch --array=43-51%3 cluster/run_all_validation.slurm  # только Волна 2 (45–53°, 9 задач)
+```
+
+Задачи выполняются по порядку этапов (`0..2` URANS 49° → `3..10` сетка/`L_t` 30° → `11..18` сетка/`L_t` 45° → `19..21` URANS 15/45/50° → `22..42` замороженная форма 0–50° → `43..48` сгущение 45–50° → `49..51` граница 51–53°), не превышая **3 узла × 72 ядра = 216 ядер**. При завершении последнего задания каждого этапа автоматически запускается `collect` и собирается почтовый архив `transfer_val_<JOB>_<этап>/` (`≤ 32 МБ`), а после самого последнего задания — общий `transfer_val_<JOB>_all/` и `campaign_summary.txt`. Отмена всех задач — одним `scancel <JOB>`.
+
+*(Альтернатива через цепочку отдельных `afterany`-заданий: `bash cluster/submit_validation_chain.sh`.)*
+
+### Автоматический последовательный запуск цепочкой (`afterany`)
+
+Чтобы поставить **все этапы строго друг за другом** (`--dependency=afterany`), не превышая **3 узла по 72 ядра** (`216` ядер суммарно), со сборкой таблиц и автоматической упаковкой почтовых архивов `≤ 32 МБ` (после каждого этапа и единого итогового `transfer_<TAG>_all/`):
+
+```bash
+bash cluster/submit_validation_chain.sh --dry-run   # предпросмотр без постановки в очередь
+bash cluster/submit_validation_chain.sh             # вся цепочка (этапы 1..7 + архивы)
+bash cluster/submit_validation_chain.sh --wave1     # только Волна 1 (этапы 1..5 + архивы)
+```
+
+Отмена всей цепочки одной командой сохраняется в `run/validation_chains/<TAG>/cancel_chain.sh`, список всех номеров заданий — в `run/validation_chains/<TAG>/chain_manifest.json`. Если нужен **только** один общий архив в самом конце без промежуточных, передайте `PACK_EACH_STAGE=0`.
+
 ---
 
 ## Сводка проектов и рекомендуемый порядок запуска
@@ -124,4 +150,6 @@ PACK_INCLUDE_VTP=0 bash cluster/pack_article_validation.sh wave1_novtp run/artic
 - `cluster/nos6_wall_refine_m15.slurm`.
 - `cluster/nos6_collapse_boundary.slurm`.
 - `cluster/pack_article_validation.sh`.
+- `cluster/submit_validation_chain.sh` — последовательная цепочка `afterany` (≤ 3 узла × 72 ядра) с автоархивацией.
+- `cluster/run_all_validation.slurm` — запуск всех 7 этапов (52 задачи) **одной командой `sbatch`** (`--array=0-51%3`, `-N 1 -n 72`, автосборка и автоархивы ≤ 32 МБ).
 - `tests/test_article_validation.py`.

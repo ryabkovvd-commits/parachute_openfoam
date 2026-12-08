@@ -2,9 +2,9 @@
 #SBATCH -J w1urans
 #SBATCH -p compute1
 #SBATCH -N 1
-#SBATCH -n 36
+#SBATCH -n 72
 #SBATCH -t 1-00:00:00
-#SBATCH --array=0-3
+#SBATCH --array=0-3%3
 #SBATCH -o %x-%A_%a.out
 # Wave 1A (P0, Gap G2): Fixed-mesh URANS control on 9121 (alpha = 49 deg),
 # adding task 3 with nNonOrthogonalCorrectors=1 (mesh max non-orth ~64.4-64.9 deg).
