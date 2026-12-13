@@ -24,7 +24,7 @@
 #   NOS6_OPENFOAM_MODULE=openfoam/2212
 #   NOS6_REF_8928=/path/to/run/nos6wall/8928
 #   POROSITY_MESH_FACTOR=1.25
-#   POROSITY_ITERS=2500
+#   POROSITY_ITERS=2400   (must be a positive multiple of 200 = lcm(8,25) for run_guard)
 #   POROSITY_RELAX=0.5
 #   POROSITY_NON_ORTHO=2
 #   POROSITY_FABRIC_RELAX=0.1
@@ -58,4 +58,5 @@ fi
 exec "$P" -B -u "$B/coupled/porosity_moment_study.py" \
     --repo "$B" \
     --python "$P" \
+    --iters "${POROSITY_ITERS:-2400}" \
     ${EXTRA[@]+"${EXTRA[@]}"}

@@ -86,9 +86,37 @@ KEEP_NAMES = {
     "transportProperties", "turbulenceProperties",
 }
 
+DEFAULT_ITERS = 2400
 DEFAULT_LIMIT_BYTES = 32_000_000
 DEFAULT_PART_BYTES = 31_000_000
 STALE_LOCK_SECONDS = 1800.0
+
+
+def validate_iters(iters: int) -> int:
+    """Require steady SIMPLEC iteration count to be a positive multiple of 200 = lcm(8, 25).
+
+    coupled.py sets ``writeInterval = max(ITERS // 8, 1)`` for volume fields and
+    ``writeInterval = 25`` for the ``forces`` functionObject. run_guard.check_cfd()
+    requires both volume fields and force.dat/moment.dat to contain ``ITERS`` exactly
+    (2500 failed because 2500 % 8 != 0; 2400 satisfies both 2400 % 8 == 0 and 2400 % 25 == 0).
+    """
+    val = int(iters)
+    if val < 200 or val % 200 != 0:
+        raise ValueError(
+            f"Steady ITERS must be an integer >= 200 and divisible by 200 = lcm(8, 25) "
+            f"(got {iters!r}); use e.g. 2400, 2600, 3000, or 3200."
+        )
+    return val
+
+
+def simplefoam_ended_cleanly(log_path: Path) -> bool:
+    """Return True if log.simpleFoam finished cleanly without fatal errors or NaN."""
+    if not log_path.is_file():
+        return False
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    if "FOAM FATAL" in text or re.search(r"\b(?:nan|infinity)\b", text, re.I):
+        return False
+    return bool(re.search(r"^\s*End\s*$", text, re.M))
 
 
 @dataclass(frozen=True)
@@ -333,6 +361,8 @@ def discover_reference_8928(repo: Path, explicit: str | None = None) -> Path | N
         for pat in (
             "run/validation_all/*/05_fixed_shape_m15/setup/reference_a00.npy",
             "run/fixed_shape*/*/setup/reference_a00.npy",
+            "run/porosity_study/*/setup/seed_a00.npy",
+            "run/porosity_v2/*/setup/reference_a00.npy",
         ):
             for hit in sorted(base.glob(pat)):
                 candidates.append(hit)
@@ -521,6 +551,7 @@ def build_cs_command(
     fabric_tan: float,
     pressure_gradient: str,
 ) -> list[str]:
+    iters_val = validate_iters(iters)
     cmd = [
         python_exe,
         "-B",
@@ -529,7 +560,7 @@ def build_cs_command(
         NAME,
         "0",
         "0",
-        str(int(iters)),
+        str(iters_val),
         "1",
         str(seed_path),
         "--patch=nos6,cords,validation_flags",
@@ -682,8 +713,23 @@ def analyze_canopy_zones(case_work: Path, row: dict[str, Any]) -> tuple[dict[str
     from aero_diagnostics import input_shape, make_mesh, pressure_folder
 
     folder = pressure_folder(case_work, NAME, row)
-    c_m, a_m, n_m, p_m = vtp.faces_of(folder / "master.vtp")
-    c_s, _, _, p_s = vtp.faces_of(folder / "slave.vtp")
+    orig_arrays = vtp.arrays
+    common_fields = orig_arrays(folder / "master.vtp").keys() & orig_arrays(folder / "slave.vtp").keys()
+    pressure_field = next((k for k in ("pMean", "p") if k in common_fields), None)
+    if pressure_field is None:
+        raise ValueError(f"No common pressure field (pMean or p) in {folder}")
+
+    def _pressure_reader(path: Path) -> dict[str, Any]:
+        data = orig_arrays(path)
+        data["p"] = data[pressure_field]
+        return data
+
+    try:
+        vtp.arrays = _pressure_reader
+        c_m, a_m, n_m, p_m = vtp.faces_of(folder / "master.vtp")
+        c_s, _, _, p_s = vtp.faces_of(folder / "slave.vtp")
+    finally:
+        vtp.arrays = orig_arrays
     mate = vtp.nearest(c_m, c_s)
     back = vtp.nearest(c_s, c_m)
     dist = np.linalg.norm(c_m - c_s[mate], axis=1)
@@ -1357,6 +1403,7 @@ def run_single_task(
     term_flag: dict[str, bool],
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    iters = validate_iters(iters)
     manifest = ensure_study_setup(
         study_root,
         repo,
@@ -1414,25 +1461,41 @@ def run_single_task(
     rc = run_child_with_sigterm(cmd, cwd=case_dir, env=env, log_path=case_dir / "driver.log", term_flag=term_flag)
 
     retry_used = False
+    retry_attempts = 0
     relax_used = relax
     frel_used = fabric_relax
-    if rc != 0 and not term_flag["triggered"] and retry_on_blowup and task.canopy_model == "fabric":
-        # One gentle retry specifically to handle OpenFOAM 2212 startup spikes on porous baffles
+    retry_ladder = (
+        (min(relax, 0.4), min(fabric_relax, 0.05)),
+        (min(relax, 0.35), min(fabric_relax, 0.02)),
+    )
+    for attempt_idx, (cand_relax, cand_frel) in enumerate(retry_ladder, start=1):
+        if rc == 0 or term_flag["triggered"] or not retry_on_blowup or task.canopy_model != "fabric":
+            break
+        sf_log = case_dir / "case" / "log.simpleFoam"
+        if simplefoam_ended_cleanly(sf_log):
+            print(
+                f"[NO-RETRY] {task.task_id} exited rc={rc} AFTER clean simpleFoam End; "
+                "skipping CFD retry (inspect driver.log for post-CFD check failure).",
+                flush=True,
+            )
+            break
+        if cand_relax >= relax_used and cand_frel >= frel_used:
+            continue
         retry_used = True
-        relax_used = min(relax, 0.4)
-        frel_used = min(fabric_relax, 0.05)
+        retry_attempts = attempt_idx
+        relax_used = cand_relax
+        frel_used = cand_frel
         print(
-            f"[RETRY] {task.task_id} exited rc={rc}; retrying once with "
+            f"[RETRY {attempt_idx}] {task.task_id} exited rc={rc}; retrying with "
             f"--relax={relax_used:g} --fabric-relax={frel_used:g}",
             flush=True,
         )
         for nm in ("driver.log",):
             p = case_dir / nm
             if p.is_file():
-                shutil.copy2(p, case_dir / f"{nm}.attempt1")
-        sf_log = case_dir / "case" / "log.simpleFoam"
+                shutil.copy2(p, case_dir / f"{nm}.attempt{attempt_idx}")
         if sf_log.is_file():
-            shutil.copy2(sf_log, case_dir / "log.simpleFoam.attempt1")
+            shutil.copy2(sf_log, case_dir / f"log.simpleFoam.attempt{attempt_idx}")
         for sub_dir in ("case", "fields", "out"):
             sp = case_dir / sub_dir
             if sp.exists():
@@ -1522,7 +1585,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--expected-tasks", type=int, default=None, help="Total expected tasks (defaults to 36)")
     ap.add_argument("--ref-8928", default=None, help="Optional path to 8928 (or 8928/a00) reference shape")
     ap.add_argument("--mesh-factor", type=float, default=float(os.environ.get("POROSITY_MESH_FACTOR", "1.25")))
-    ap.add_argument("--iters", type=int, default=int(os.environ.get("POROSITY_ITERS", "2500")))
+    ap.add_argument("--iters", type=int, default=int(os.environ.get("POROSITY_ITERS", str(DEFAULT_ITERS))))
     ap.add_argument("--relax", type=float, default=float(os.environ.get("POROSITY_RELAX", "0.5")))
     ap.add_argument("--non-ortho", type=int, default=int(os.environ.get("POROSITY_NON_ORTHO", "2")))
     ap.add_argument("--fabric-relax", type=float, default=float(os.environ.get("POROSITY_FABRIC_RELAX", "0.1")))

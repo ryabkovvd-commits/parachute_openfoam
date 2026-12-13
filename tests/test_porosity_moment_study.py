@@ -122,7 +122,7 @@ class CsPatchCompatibilityTests(unittest.TestCase):
                 task,
                 Path("dummy_seed.npy"),
                 mesh_factor=1.25,
-                iters=2500,
+                iters=2400,
                 relax=0.5,
                 non_ortho=2,
                 fabric_relax=0.1,
@@ -140,6 +140,24 @@ class CsPatchCompatibilityTests(unittest.TestCase):
                 self.assertIn("EXTRA(write, head, CORES)", src)
             else:
                 self.assertIn('".*canopy.*" {{ type noSlip; }}', src)
+
+    def test_validate_iters_enforces_multiple_of_200(self) -> None:
+        for ok in (200, 2400, 3000, 3200):
+            self.assertEqual(pms.validate_iters(ok), ok)
+        for bad in (0, 8, 16, 100, 2500, 2408, -200):
+            with self.assertRaises(ValueError):
+                pms.validate_iters(bad)
+
+    def test_simplefoam_ended_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "log.simpleFoam"
+            self.assertFalse(pms.simplefoam_ended_cleanly(p))
+            p.write_text("Time = 2400\nEnd\n", encoding="utf-8")
+            self.assertTrue(pms.simplefoam_ended_cleanly(p))
+            p.write_text("Time = 2400\nFOAM FATAL ERROR\nEnd\n", encoding="utf-8")
+            self.assertFalse(pms.simplefoam_ended_cleanly(p))
+            p.write_text("Time = 2400\nNaN detected\nEnd\n", encoding="utf-8")
+            self.assertFalse(pms.simplefoam_ended_cleanly(p))
 
 
 class DiagnosticsAndMetricsTests(unittest.TestCase):

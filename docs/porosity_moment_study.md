@@ -32,9 +32,9 @@ $$\frac{\Delta p}{\rho} = D\,U_n + C_w\,|U_n|\,U_n.$$
 По умолчанию используются проверенные стабилизированные настройки `cs.py` (`--patch=nos6,cords,validation_flags`):
 
 - `--mesh=1.25` (~0.98 млн ячеек, ~5–8 мин/точку на 72 ядрах, вся серия ~1.5 ч на 3 узлах);
-- `ITERS = 2500`, `--relax=0.5`, `--non-ortho=2`, `--fabric-relax=0.1`;
+- `ITERS = 2400` (строго кратно 200 = НОК(8, 25), чтобы и объёмные поля `writeInterval = ITERS // 8 = 300`, и `forces` с шагом 25 точно совпадали с `endTime = 2400` при проверке `run_guard.check_cfd`), `--relax=0.5`, `--non-ortho=2`, `--fabric-relax=0.1`;
 - `--write-yplus`, `--write-checkmesh`;
-- при ненулевом коде возврата `simpleFoam` на проницаемом варианте выполняется один автоматический повтор со смягчённой релаксацией `--relax=0.4 --fabric-relax=0.05` (с сохранением `log.simpleFoam.attempt1` и флагом `retry_used=true`).
+- при сбое или расхождении `simpleFoam` на проницаемом варианте выполняется автоматический повтор со смягчённой релаксацией (`--relax=0.4 --fabric-relax=0.05`, затем при необходимости `--relax=0.35 --fabric-relax=0.02`, с сохранением `log.simpleFoam.attempt1` и флагом `retry_used=true`). Ошибки пост-обработки после штатного завершения `simpleFoam` не вызывают повторный прогон CFD.
 
 ## Запуск на кластере одной командой `sbatch`
 
@@ -55,7 +55,7 @@ sbatch cluster/porosity_moment_study.slurm /путь/к/run/nos6wall/8928
 Опциональные переменные окружения:
 
 - `POROSITY_MESH_FACTOR=1.5` — переключить густоту сетки (по умолчанию `1.25`);
-- `POROSITY_ITERS=2500` — число итераций `simpleFoam`;
+- `POROSITY_ITERS=2400` — число итераций `simpleFoam` (обязательно кратно 200);
 - `POROSITY_RELAX=0.5`, `POROSITY_NON_ORTHO=2`, `POROSITY_FABRIC_RELAX=0.1`;
 - `PACK_INCLUDE_VTP=1` — дополнительно включить `surfacePressure/{master,slave}.vtp` в архив.
 
