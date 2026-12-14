@@ -39,7 +39,7 @@
 #   PORV2_URANS_MAX_DT=0.001
 #   PORV2_URANS_OUTER=2
 #   PORV2_URANS_NON_ORTHO=1
-#   PORV2_URANS_FABRIC_RELAX=0.05
+#   PORV2_URANS_FABRIC_RELAX=0.001
 #   PACK_INCLUDE_ZONAL_VTP=1    (default 1: keep surfacePressure VTP for 0..3 zonal cases)
 #   PACK_INCLUDE_ALL_VTP=0      (set 1 to include VTP for all 11 tasks)
 set -euo pipefail

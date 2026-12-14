@@ -11,7 +11,7 @@ Single-sbatch 11-task Slurm array (`--array=0-10%3`, <= 3 nodes x 72 cores = 216
                           at realistic permeabilities 30 CFM (20, 30 deg) and 120 CFM
                           (15, 30 deg), with per-pass self-intersection and cord-slack audit.
   Group C (9..10, urans): Verified fixed-shape unsteady URANS (pimpleFoam, T=2.0 s, avg 1..2 s,
-                          Co<=0.25, dt<=0.001 s, outer=2, nonOrtho=1, fabric-relax=0.05) at
+                          Co<=0.25, dt<=0.001 s, outer=2, nonOrtho=1, fabric-relax=0.001) at
                           120 CFM and 274 CFM (30 deg) via additive coupled/urans_controls.py.
 
 Automatically aggregates porosity_v2_summary.{csv,json,md}, porosity_v2_zones_summary.csv,
@@ -62,7 +62,7 @@ DEFAULT_URANS_MAX_CO = 0.25
 DEFAULT_URANS_MAX_DT = 0.001
 DEFAULT_URANS_OUTER = 2
 DEFAULT_URANS_NON_ORTHO = 1
-DEFAULT_URANS_FABRIC_RELAX = 0.05
+DEFAULT_URANS_FABRIC_RELAX = 0.001
 DEFAULT_SHAPE_TOL = 0.03
 DEFAULT_MZ_TOL = 0.001
 DEFAULT_MZ_REL_TOL = 0.02

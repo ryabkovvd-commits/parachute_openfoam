@@ -14,7 +14,7 @@
    - 8 сопряжённых проходов (`--all-passes`, `2400` итераций на проход, `--relax=0.5`, `--non-ortho=2`, `--fabric-relax=0.1`, `--mz-tol=0.001 --mz-rel-tol=0.02 --shape-tol=0.03`), автоматический по-проходный аудит самопересечений оболочки и провисания строп (`inspect_shape_geometry`) и зональный разбор финального прохода.
 3. **Группа C (задачи `9..10`) — верифицированный нестационарный URANS (`pimpleFoam`) на проницаемой ткани:**
    - 2 режима при $\alpha = 30^\circ$ для `120 CFM` (граница бифуркации) и `274 CFM` (ткань 56011П — прямой нестационарный тест расхождения Носарев фиг. 12 vs Хайнрих–Хаак);
-   - подключаемый без изменения ядра патч `coupled/urans_controls.py` (`--patch=nos6,cords,validation_flags,urans_controls`), физическое время $T = 2.0\,\text{с}$, окно осреднения $[1.0, 2.0]\,\text{с}$, $\mathrm{Co}_{\max} = 0.25$, $\Delta t_{\max} = 0.001\,\text{с}$, `nOuterCorrectors = 2`, `nNonOrthogonalCorrectors = 1`, `--fabric-relax=0.05` (без флага `--relax`, несовместимого с URANS);
+   - подключаемый без изменения ядра патч `coupled/urans_controls.py` (`--patch=nos6,cords,validation_flags,urans_controls`), физическое время $T = 2.0\,\text{с}$, окно осреднения $[1.0, 2.0]\,\text{с}$, $\mathrm{Co}_{\max} = 0.25$, $\Delta t_{\max} = 0.001\,\text{с}$, `nOuterCorrectors = 2`, `nNonOrthogonalCorrectors = 1`, `--fabric-relax=0.001` (без флага `--relax`, несовместимого с URANS);
    - точное взвешенное по времени осреднение сил и момента (`weighted_stats` с 4 четвертными блоками), осреднение прямых нагрузок строп по всем временным срезам $t \ge 1.0\,\text{с}$ и зональный разбор осреднённого поля `pMean`.
 
 ## Матрица из 11 задач
