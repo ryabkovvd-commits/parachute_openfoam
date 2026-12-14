@@ -449,7 +449,13 @@ for _name in filter(None, patches):
 if sector_mesh_guard:
     from shlex import quote
 
-    guard_command = " ".join((quote(sys.executable), "-B", quote(str(HERE / "mesh_preflight.py"))))
+    mesh_gate_mode = FLAG.get("--mesh-gate", "strict")
+    if mesh_gate_mode not in ("strict", "topology"):
+        sys.exit(f"cs.py: unsupported --mesh-gate={mesh_gate_mode!r} (expected strict or topology)")
+    guard_parts = [quote(sys.executable), "-B", quote(str(HERE / "mesh_preflight.py"))]
+    if mesh_gate_mode != "strict":
+        guard_parts.append(f"--gate-mode={mesh_gate_mode}")
+    guard_command = " ".join(guard_parts)
     mesh_guard = "{MESH_GUARD_COMMAND}"
     mesh_gate = mesh_guard + ' --audit "$KEEP_ROOT" || exit 21'
     native_build = mesh_guard + ' --build-and-repair "$KEEP_ROOT" || exit 21'

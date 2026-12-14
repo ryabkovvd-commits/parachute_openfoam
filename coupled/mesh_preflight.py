@@ -214,10 +214,12 @@ def exact_pairs(directory):
     return len(names)
 
 
-def audit(case, archive):
+def audit(case, archive, *, gate_mode="strict"):
+    if gate_mode not in ("strict", "topology"):
+        raise ValueError(f"Unsupported gate_mode: {gate_mode!r}")
     archive.mkdir(parents=True,exist_ok=True)
     log = case / "log.checkMesh.recovery"
-    data = {"passed":False,"exact_pairs":None}
+    data = {"passed":False,"exact_pairs":None,"gate_mode":gate_mode}
     try:
         completed = subprocess.run(["checkMesh","-constant","-time","0:0","-noZero","-allTopology","-allGeometry"],cwd=case,
                                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,check=False)
@@ -225,18 +227,33 @@ def audit(case, archive):
         output = completed.stdout.decode(errors="replace")
         region = re.search(r"Number of regions:\s*(\d+)",output)
         volume = re.search(r"Min volume\s*=\s*([+\d.eE-]+)",output)
+        nonorth = re.search(r"non-orthogonality Max:\s*([+\d.eE-]+)",output,re.I)
+        skew = re.search(r"Max skewness\s*=\s*([+\d.eE-]+)",output,re.I)
         data["regions"] = int(region[1]) if region else None
         data["min_volume_m3"] = float(volume[1].rstrip(".")) if volume else None
+        data["max_nonorth_deg"] = float(nonorth[1].rstrip(".")) if nonorth else None
+        data["max_skewness"] = float(skew[1].rstrip(".")) if skew else None
         data["check_mesh_exit_code"] = completed.returncode
         data["failed_checks"] = [s.strip() for s in output.splitlines() if "***" in s]
         mesh = case / "constant/polyMesh"
         data["patch_counts"] = {name:count for name,(_,count) in patch_ranges(mesh).items()}
         data["exact_pairs"] = exact_pairs(mesh)
-        if (completed.returncode or data["regions"] != 1 or not np.isfinite(data["min_volume_m3"] or 0)
-                or (data["min_volume_m3"] or 0) <= 0
-                or not re.search(r"(?m)^\s*Mesh OK\.\s*$",output)
-                or re.search(r"\bFailed\s+\d+\s+mesh checks?",output)):
-            raise ValueError("checkMesh did not approve the mesh")
+        base_ok = (completed.returncode == 0 and data["regions"] == 1
+                   and np.isfinite(data["min_volume_m3"] or 0)
+                   and (data["min_volume_m3"] or 0) > 0)
+        if gate_mode == "strict":
+            if (not base_ok
+                    or not re.search(r"(?m)^\s*Mesh OK\.\s*$",output)
+                    or re.search(r"\bFailed\s+\d+\s+mesh checks?",output)):
+                raise ValueError("checkMesh did not approve the mesh")
+        else:
+            bad_topo = ("Error in face pyramids" in output
+                        or "Zero or negative cell volume" in output
+                        or "Negative face area" in output)
+            too_nonorth = (data["max_nonorth_deg"] is not None and data["max_nonorth_deg"] >= 75.0)
+            too_skew = (data["max_skewness"] is not None and data["max_skewness"] >= 15.0)
+            if not base_ok or bad_topo or too_nonorth or too_skew:
+                raise ValueError("topology mesh gate rejected the mesh")
         data["passed"] = True
     except (OSError,ValueError,TypeError,AttributeError,IndexError) as error:
         data["error"] = str(error)
@@ -257,13 +274,15 @@ if __name__ == "__main__":
     for option in ("audit","build-and-repair","repair-existing"):
         mode.add_argument("--"+option,type=Path,metavar="ARCHIVE")
     parser.add_argument("--apex-tolerance-m",type=float,default=.0005)
+    parser.add_argument("--gate-mode",choices=("strict","topology"),default="strict")
     options = parser.parse_args()
+    audit_fn = lambda c, a: audit(c, a, gate_mode=options.gate_mode)
     if options.audit is not None:
-        raise SystemExit(audit(Path.cwd(),options.audit))
+        raise SystemExit(audit_fn(Path.cwd(),options.audit))
     if not np.isfinite(options.apex_tolerance_m) or options.apex_tolerance_m<0:
         parser.error("--apex-tolerance-m must be finite and nonnegative")
     from meshrepair.runner import run_repair
     builder = "native" if options.build_and_repair is not None else "imported"
     archive = options.build_and_repair or options.repair_existing
-    raise SystemExit(run_repair(Path.cwd(),archive.resolve(),builder=builder,audit=audit,
+    raise SystemExit(run_repair(Path.cwd(),archive.resolve(),builder=builder,audit=audit_fn,
                                 apex_tolerance_m=options.apex_tolerance_m))
