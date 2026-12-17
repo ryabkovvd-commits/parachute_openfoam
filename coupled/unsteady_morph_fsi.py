@@ -693,14 +693,22 @@ def parse_checkmesh_quality(log_path: Path) -> dict[str, Any]:
     m_vol = re.search(r"Min volume\s*=\s*(" + NUM_RE + r")", text)
     m_cells = re.search(r"cells:\s*(\d+)", text)
     m_fail = re.search(r"Failed\s+(\d+)\s+mesh checks", text)
-    has_neg = bool(re.search(r"Negative volume|Error in face pyramids|incorrectly oriented", text, re.I))
+    min_vol = float(m_vol.group(1)) if m_vol else None
+    has_neg = bool(
+        (min_vol is not None and min_vol <= 0.0)
+        or re.search(
+            r"Zero or negative cell volume|Zero or negative face area|Negative volume(?!\s+decomposition\s+tets)|Error in face pyramids|incorrectly oriented",
+            text,
+            re.I,
+        )
+    )
     mesh_ok = bool(re.search(r"^Mesh OK\.", text, re.M)) and not has_neg
     return {
         "cells": int(m_cells.group(1)) if m_cells else None,
         "max_non_ortho": float(m_no.group(1)) if m_no else None,
         "avg_non_ortho": float(m_no.group(2)) if m_no else None,
         "max_skewness": float(m_sk.group(1)) if m_sk else None,
-        "min_volume": float(m_vol.group(1)) if m_vol else None,
+        "min_volume": min_vol,
         "failed_checks": int(m_fail.group(1)) if m_fail else (0 if mesh_ok else None),
         "has_negative_or_inverted": has_neg,
         "mesh_ok": mesh_ok,
