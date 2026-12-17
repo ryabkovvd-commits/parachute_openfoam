@@ -108,9 +108,12 @@ class PorousBaffleDriverTests(unittest.TestCase):
                 # 5) PBiCGStab + DILU prevents symGaussSeidel 1000-iter stall on cyclic baffles
                 fvs = (case / "system" / "fvSolution").read_text(encoding="utf-8")
                 self.assertIn("PBiCGStab", fvs)
-                # 6) RANS script restores 0.orig AFTER createBaffles -overwrite
+                # 6) RANS script wipes 0/ (e.g. 0/cellToRegion) before AND after createBaffles
+                #    so cp -r 0.orig 0 never nests into 0/0.orig/ (fixes job 9739 Group A bug!)
                 rsh = pbd.build_rans_script(72, 2400, prepare_ddes_start=(mode == "ddes"))
                 self.assertLess(rsh.index("createBaffles -overwrite"), rsh.index("cp -r 0.orig 0"))
+                self.assertIn("createBaffles -overwrite                 > log.createBaffles 2>&1  || exit 16\nrm -rf 0\ncp -r 0.orig 0", rsh)
+                self.assertIn("test -f 0/p && test -f 0/U", rsh)
 
             # Verify switch_case_to_ddes writes kOmegaSSTDDES + linearUpwind + fieldAverage
             ddes_case = root / "pb_ddes" / "case"
@@ -182,6 +185,45 @@ class UnsteadyMorphFSIv2FixesTests(unittest.TestCase):
             self.assertIn("checkMesh -time 99999", mm_sh)
             self.assertIn('rm -f "1/phi"', mm_sh)
             self.assertIn('if [ "$d" != "0" ] && [ "$d" != "1" ];', mm_sh)
+
+    def test_checkmesh_parser_ignores_face_tets_but_catches_real_inversion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "log.checkMesh"
+            # Exact job 9739 ufsi2_p274_a30 seg001 output: healthy volumes & pyramids, only face tets warning
+            p.write_text(
+                "cells:            505936\n"
+                "    Min volume = 1.6849845e-06. Max volume = 0.18259538.  Total volume = 18633.746.  Cell volumes OK.\n"
+                "    Mesh non-orthogonality Max: 64.907073 average: 5.5340629\n"
+                "    Face pyramids OK.\n"
+                "    Max skewness = 3.9997636 OK.\n"
+                " ***Error in face tets: 11 faces with low quality or negative volume decomposition tets.\n"
+                "Failed 3 mesh checks.\n",
+                encoding="utf-8",
+            )
+            qm = umf.parse_checkmesh_quality(p)
+            self.assertFalse(qm["has_negative_or_inverted"])
+            self.assertAlmostEqual(qm["min_volume"], 1.6849845e-06)
+            self.assertAlmostEqual(qm["max_skewness"], 3.9997636)
+
+            # Real negative cell volume MUST trigger has_negative_or_inverted=True
+            p.write_text(
+                "cells:            505936\n"
+                " ***Zero or negative cell volume detected.  Minimum negative volume: -1.2e-08\n"
+                "    Min volume = -1.2e-08. Max volume = 0.18.\n"
+                "Failed 1 mesh checks.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(umf.parse_checkmesh_quality(p)["has_negative_or_inverted"])
+
+            # Real inverted face pyramids MUST trigger has_negative_or_inverted=True
+            p.write_text(
+                "cells:            505936\n"
+                "    Min volume = 1.0e-06.\n"
+                " ***Error in face pyramids: 4 faces are incorrectly oriented.\n"
+                "Failed 1 mesh checks.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(umf.parse_checkmesh_quality(p)["has_negative_or_inverted"])
 
 
 class ComboStudyMatrixAndGovernanceTests(unittest.TestCase):

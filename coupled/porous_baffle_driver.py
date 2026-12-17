@@ -551,8 +551,11 @@ rm -rf processor* postProcessing dynamicCode constant/polyMesh 0 [1-9]*
 blockMesh                                > log.blockMesh 2>&1      || exit 11
 snappyHexMesh -overwrite                 > log.snappyHexMesh 2>&1  || exit 12
 splitMeshRegions -largestOnly -overwrite > log.split 2>&1          || exit 15
+rm -rf 0
 createBaffles -overwrite                 > log.createBaffles 2>&1  || exit 16
+rm -rf 0
 cp -r 0.orig 0
+test -f 0/p && test -f 0/U && test -f 0/k && test -f 0/omega && test -f 0/nut || exit 16
 checkMesh -allTopology -allGeometry      > log.checkMesh 2>&1      || true
 {decomp}{solve}
 {post}"""
