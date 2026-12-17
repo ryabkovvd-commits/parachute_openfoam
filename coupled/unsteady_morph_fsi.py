@@ -140,9 +140,44 @@ def skirt_diameter(mesh: Any, pos: np.ndarray) -> float:
     return float(2.0 * np.linalg.norm(radial, axis=1).mean())
 
 
-def make_fabric_u_block(D: float, Cw: float, fabric_relax: float, fabric_tan: float = 0.0) -> str:
-    """Render codedFixedValue boundary entries for canopy and canopy_slave from fabricU.txt."""
+def make_fabric_u_block(
+    D: float,
+    Cw: float,
+    fabric_relax: float,
+    fabric_tan: float = 0.0,
+    *,
+    persist_un: bool = True,
+) -> str:
+    """Render codedFixedValue boundary entries for canopy and canopy_slave from fabricU.txt.
+
+    When ``persist_un`` is True (default), ``Un`` is initialized on first call from the
+    normal component of the loaded boundary velocity ``*this`` rather than zero, so
+    warm-up and multi-segment ``pimpleFoam`` restarts preserve permeability seamlessly
+    instead of resetting ``Un`` to 0 at every segment boundary.
+    """
     code = (HERE / "fabricU.txt").read_text(encoding="utf-8")
+    if persist_un:
+        old_init = "if (Un.size() != me.size()) Un.setSize(me.size(), 0.0);"
+        new_init = (
+            "if (Un.size() != me.size())\n"
+            "{\n"
+            "    Un.setSize(me.size(), 0.0);\n"
+            "    const vectorField nf0(me.nf());\n"
+            "    const vectorField& prevUb = *this;\n"
+            "    forAll(Un, i)\n"
+            "    {\n"
+            "        Un[i] = (master ? 1.0 : -1.0)*(prevUb[i] & nf0[i]);\n"
+            "    }\n"
+            "}"
+        )
+        if old_init not in code:
+            raise RuntimeError("fabricU.txt missing expected Un initialization line")
+        code = code.replace(old_init, new_init, 1)
+        code = code.replace(
+            "if (master && now % 50 == 0)",
+            "if (master && (now == 1 || now % 50 == 0))",
+            1,
+        )
     code = (
         code.replace("FAB_D", repr(float(D)))
         .replace("FAB_CW", repr(float(Cw)))
@@ -165,10 +200,11 @@ def write_u_field(
     time_dir: str = "0",
     fabric: tuple[float, float] | None = None,
     fabric_relax: float = 0.05,
+    persist_un: bool = True,
 ) -> None:
     vec = f"(0 0 {pms.SPEED:.6f})"
     if fabric is not None:
-        canopy_bc = make_fabric_u_block(fabric[0], fabric[1], fabric_relax)
+        canopy_bc = make_fabric_u_block(fabric[0], fabric[1], fabric_relax, persist_un=persist_un)
     else:
         canopy_bc = '    ".*canopy.*" { type noSlip; }'
     write_text(
@@ -320,9 +356,9 @@ writeFormat binary;  writePrecision 8;  writeCompression off;
 timeFormat general;  timePrecision 8;  runTimeModifiable false;
 """,
     )
-    baffle_constraint = (
-        "\nconstraints { baffles { type preserveBaffles; } }\n" if fabric is not None else "\n"
-    )
+    # Always preserve baffle pairs on the same MPI rank (both impermeable and porous!)
+    # so master/slave canopy faces never drift apart across ranks during morphing.
+    baffle_constraint = "\nconstraints { baffles { type preserveBaffles; } }\n"
     write_text(
         case / "system" / "decomposeParDict",
         head("dictionary", "decomposeParDict", "system")
@@ -504,6 +540,146 @@ functions
             u_path.write_bytes(updated)
 
 
+def switch_case_to_unsteady_movemesh(
+    case: Path,
+    *,
+    seg_s: float,
+    max_co: float,
+    max_dt: float,
+    outer: int,
+    non_ortho: int,
+    surface_stride: int,
+    fabric: tuple[float, float] | None,
+    unsteady_fabric_relax: float,
+) -> None:
+    """Configure pure staticFvMesh pimpleFoam for segments, with one-shot moveMesh between segments.
+
+    Eliminates per-timestep meshWave/displacementLaplacian overhead (~10x speedup) AND avoids
+    applying an entire segment's displacement in a single ~0.2 ms sub-step (which previously
+    caused a spurious ~90 m/s impulsive wall-kick force spike and Courant collapse).
+    """
+    dyn = case / "constant" / "dynamicMeshDict"
+    if dyn.exists():
+        dyn.unlink()
+    write_text(
+        case / "system" / "fvSchemes",
+        head("dictionary", "fvSchemes", "system")
+        + """
+ddtSchemes { default backward; }
+gradSchemes { default cellLimited Gauss linear 1; }
+divSchemes { default none; div(phi,U) Gauss linearUpwind grad(U);
+  div(phi,k) Gauss limitedLinear 1;
+  div(phi,omega) Gauss limitedLinear 1;
+  div((nuEff*dev2(T(grad(U))))) Gauss linear; }
+laplacianSchemes { default Gauss linear limited corrected 0.33; }
+interpolationSchemes { default linear; }
+snGradSchemes { default limited corrected 0.33; }
+wallDist { method meshWave; }
+""",
+    )
+    write_text(
+        case / "system" / "fvSolution",
+        head("dictionary", "fvSolution", "system")
+        + f"""
+solvers
+{{
+    p {{ solver GAMG; tolerance 1e-6; relTol 0.01; smoother GaussSeidel; }}
+    pFinal {{ $p; relTol 0; }}
+    "(U|k|omega)" {{ solver smoothSolver; smoother symGaussSeidel; tolerance 1e-8; relTol 0.05; }}
+    "(U|k|omega)Final" {{ solver smoothSolver; smoother symGaussSeidel; tolerance 1e-8; relTol 0; }}
+    "cellDisplacement.*" {{ solver GAMG; smoother GaussSeidel; tolerance 1e-8; relTol 0; }}
+}}
+PIMPLE
+{{
+    momentumPredictor yes;
+    nOuterCorrectors {int(outer)};
+    nCorrectors 2;
+    nNonOrthogonalCorrectors {int(non_ortho)};
+    correctPhi no;
+    turbOnFinalIter false;
+}}
+relaxationFactors {{ equations {{ ".*" 1; }} }}
+""",
+    )
+    init_dt = min(max_dt / 10.0, 1e-4)
+    ctrl_txt = (
+        head("dictionary", "controlDict", "system")
+        + f"""
+application pimpleFoam;
+startFrom latestTime;  startTime 0;  stopAt endTime;  endTime {seg_s:.8g};
+deltaT {init_dt:.8g};  adjustTimeStep yes;  maxCo {max_co:.8g};  maxDeltaT {max_dt:.8g};
+writeControl adjustableRunTime;  writeInterval {seg_s:.8g};  purgeWrite 2;
+writeFormat binary;  writePrecision 8;  writeCompression off;
+timeFormat general;  timePrecision 8;  runTimeModifiable false;
+functions
+{{
+    forces
+    {{
+        type forces;  libs (forces);
+        writeControl timeStep;  writeInterval 1;
+        patches ( ".*canopy.*" );  rho rhoInf;  rhoInf {pms.RHO:.8g};
+        CofR (0 0 0);
+    }}
+    surfacePressure
+    {{
+        type surfaces;  libs (sampling);
+        writeControl timeStep;  writeInterval {int(surface_stride)};
+        surfaceFormat vtk;  fields (p);  interpolate false;
+        surfaces
+        {{
+            master {{ type patch; patches ( canopy ); }}
+            slave  {{ type patch; patches ( canopy_slave ); }}
+        }}
+    }}
+}}
+"""
+    )
+    write_text(case / "system" / "controlDict", ctrl_txt)
+    write_text(case / "system" / "controlDict.pimple", ctrl_txt)
+
+    if fabric is not None:
+        u_path = case / "0" / "U"
+        if u_path.is_file():
+            raw = u_path.read_bytes()
+            pat = re.compile(rb"(const scalar Dc = [^;]+, lambda = )([0-9.eE+-]+)(;)")
+            updated, hits = pat.subn(
+                rf"\g<1>{repr(float(unsteady_fabric_relax))}\g<3>".encode("ascii"),
+                raw,
+            )
+            if hits != 2:
+                raise RuntimeError(
+                    f"Expected 2 fabricU lambda assignments in 0/U, patched {hits}"
+                )
+            u_path.write_bytes(updated)
+
+
+def parse_fabric_seg_log(log_path: Path) -> dict[str, Any]:
+    """Parse first and last fabricWall lines from a segment pimpleFoam log (verifies Un persistence)."""
+    if not log_path.is_file():
+        return {}
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    pat = re.compile(
+        r"fabricWall:\s+time\s+(\S+)\s+mean dp\s+(\S+)\s+mean Un\s+(\S+)\s+"
+        r"max\|Un\|\s+(\S+)\s+flux\s+(\S+)\s+pairGap\s+(\S+)"
+    )
+    matches = pat.findall(text)
+    if not matches:
+        return {}
+    first = matches[0]
+    last = matches[-1]
+    return {
+        "fabric_first_time": first[0],
+        "fabric_first_Un_ms": float(first[2]),
+        "fabric_first_flux_m3s": float(first[4]),
+        "fabric_last_time": last[0],
+        "fabric_mean_dp_kin": float(last[1]),
+        "fabric_last_Un_ms": float(last[2]),
+        "fabric_max_abs_Un_ms": float(last[3]),
+        "fabric_last_flux_m3s": float(last[4]),
+        "fabric_pair_gap_m": float(last[5]),
+    }
+
+
 def parse_checkmesh_quality(log_path: Path) -> dict[str, Any]:
     """Parse checkMesh log for non-orthogonality, skewness, min volume, and topology failure flags."""
     if not log_path.is_file():
@@ -645,18 +821,29 @@ def _run_bash(
     )
 
 
+def _mpirun_cmd(cores: int, solver_cmd: str) -> str:
+    extra = os.environ.get("NOS6_MPIRUN_EXTRA", "").strip()
+    if int(cores) <= 1 and not extra:
+        return solver_cmd
+    prefix = f"mpirun {extra} -np {int(cores)}" if extra else f"mpirun -np {int(cores)}"
+    return f"{prefix} {solver_cmd} -parallel"
+
+
 def build_phase0_script(cores: int, warmup_iters: int) -> str:
     """Bash script for Phase 0: blockMesh -> snappyHexMesh -> splitMeshRegions -> warm-up simpleFoam."""
+    use_par = int(cores) > 1 or bool(os.environ.get("NOS6_MPIRUN_EXTRA", "").strip())
+    decomp = "decomposePar -force                      > log.decomposePar.warm 2>&1 || exit 13\n" if use_par else ""
+    solve = f"{_mpirun_cmd(cores, 'simpleFoam')} > log.simpleFoam.warm 2>&1 || exit 14"
+    recon = "reconstructPar -latestTime               > log.reconstruct.warm 2>&1 || exit 18\n" if use_par else ""
     return f"""set -eo pipefail
 rm -rf processor* postProcessing dynamicCode constant/polyMesh
 blockMesh                                > log.blockMesh 2>&1      || exit 11
 snappyHexMesh -overwrite                 > log.snappyHexMesh 2>&1  || exit 12
 splitMeshRegions -largestOnly -overwrite > log.split 2>&1          || exit 15
+cp -f constant/polyMesh/points constant/polyMesh/points.orig
 checkMesh -allTopology -allGeometry      > log.checkMesh.base 2>&1 || true
-decomposePar -force                      > log.decomposePar.warm 2>&1 || exit 13
-mpirun -np {int(cores)} simpleFoam -parallel > log.simpleFoam.warm 2>&1 || exit 14
-reconstructPar -latestTime               > log.reconstruct.warm 2>&1 || exit 18
-[ -d "{int(warmup_iters)}" ] || exit 18
+{decomp}{solve}
+{recon}[ -d "{int(warmup_iters)}" ] || exit 18
 for f in U p k omega nut; do
     if [ -f "{int(warmup_iters)}/$f" ]; then
         cp -f "{int(warmup_iters)}/$f" "0/$f"
@@ -667,12 +854,13 @@ for f in U p k omega nut; do
         exit 18
     fi
 done
-rm -rf "{int(warmup_iters)}" 0/phi 0/phi.gz 0/uniform processor* postProcessing dynamicCode
+# Keep dynamicCode compiled from warm-up so cordDrag never races across MPI ranks on seg 1.
+rm -rf "{int(warmup_iters)}" 0/phi 0/phi.gz 0/uniform processor* postProcessing
 """
 
 
 def build_segment_script(cores: int, seg_idx: int, end_time: float, *, first_segment: bool) -> str:
-    """Bash script for one unsteady pimpleFoam + displacementLaplacian segment + checkMesh audit."""
+    """Bash script for one unsteady pimpleFoam + displacementLaplacian segment (legacy dynamic mode)."""
     decomp_block = (
         "decomposePar -force > log.decomposePar.ufsi 2>&1 || exit 13\n"
         if first_segment
@@ -686,11 +874,75 @@ def build_segment_script(cores: int, seg_idx: int, end_time: float, *, first_seg
     )
     return f"""set -eo pipefail
 foamDictionary system/controlDict -entry endTime -set {end_time:.8g} > /dev/null 2>&1
-{decomp_block}mpirun -np {int(cores)} pimpleFoam -parallel > log.pimpleFoam.seg{seg_idx:03d} 2>&1 || exit 14
-mpirun -np {int(cores)} checkMesh -parallel -latestTime > log.checkMesh.seg{seg_idx:03d} 2>&1 || true
+{decomp_block}{_mpirun_cmd(cores, 'pimpleFoam')} > log.pimpleFoam.seg{seg_idx:03d} 2>&1 || exit 14
+{_mpirun_cmd(cores, 'checkMesh -latestTime')} > log.checkMesh.seg{seg_idx:03d} 2>&1 || true
 LAST_DONE=$(foamListTimes -processor -latestTime 2>/dev/null | tail -1)
 echo "UFSI_LAST_TIME=$LAST_DONE"
 """
+
+
+def build_movemesh_segment_script(cores: int, seg_idx: int, end_time: float, *, first_segment: bool) -> str:
+    """Run one pure staticFvMesh pimpleFoam segment and reconstruct latest time for one-shot morphing."""
+    use_par = int(cores) > 1 or bool(os.environ.get("NOS6_MPIRUN_EXTRA", "").strip())
+    decomp_block = (
+        "decomposePar -force > log.decomposePar.ufsi 2>&1 || exit 13\n"
+        if (first_segment and use_par)
+        else ""
+    )
+    recon_block = (
+        f"reconstructPar -latestTime > log.reconstruct.seg{seg_idx:03d} 2>&1 || exit 18\n"
+        'LAST_DONE=$(foamListTimes -processor -latestTime 2>/dev/null | tail -1)\n'
+        if use_par
+        else 'LAST_DONE=$(foamListTimes -latestTime 2>/dev/null | tail -1)\n'
+    )
+    return f"""set -eo pipefail
+cp -f system/controlDict.pimple system/controlDict
+foamDictionary system/controlDict -entry endTime -set {end_time:.8g} > /dev/null 2>&1
+{decomp_block}{_mpirun_cmd(cores, 'pimpleFoam')} > log.pimpleFoam.seg{seg_idx:03d} 2>&1 || exit 14
+{recon_block}echo "UFSI_LAST_TIME=$LAST_DONE"
+"""
+
+
+def build_apply_movemesh_script(cores: int, seg_idx: int, last_time_str: str) -> str:
+    """Apply one-shot moveMesh (time 0 -> 99999, never colliding with t=1.0), checkMesh, and re-decompose."""
+    use_par = int(cores) > 1 or bool(os.environ.get("NOS6_MPIRUN_EXTRA", "").strip())
+    decomp_block = (
+        f"rm -rf processor*\ndecomposePar -force -latestTime > log.decomposePar.seg{seg_idx:03d} 2>&1 || exit 13\n"
+        if use_par
+        else ""
+    )
+    return f"""set -eo pipefail
+cat > constant/dynamicMeshDict <<'EOF'
+FoamFile {{ version 2.0; format ascii; class dictionary; location "constant"; object dynamicMeshDict; }}
+dynamicFvMesh   dynamicMotionSolverFvMesh;
+motionSolverLibs (fvMotionSolvers);
+motionSolver    displacementLaplacian;
+diffusivity     quadratic inverseDistance (canopy canopy_slave);
+EOF
+cat > system/controlDict <<'EOF'
+FoamFile {{ version 2.0; format ascii; class dictionary; location "system"; object controlDict; }}
+application moveMesh;
+startFrom startTime;  startTime 0;  stopAt endTime;  endTime 99999;  deltaT 99999;
+writeControl timeStep;  writeInterval 1;  purgeWrite 0;
+writeFormat binary;  writePrecision 8;  writeCompression off;
+timeFormat general;  timePrecision 8;  runTimeModifiable false;
+EOF
+moveMesh > log.moveMesh.seg{seg_idx:03d} 2>&1 || exit 16
+checkMesh -time 99999 -allTopology -allGeometry > log.checkMesh.seg{seg_idx:03d} 2>&1 || true
+[ -f 99999/polyMesh/points ] || exit 16
+cp -f 99999/polyMesh/points constant/polyMesh/points
+rm -rf 99999 0/pointDisplacement constant/dynamicMeshDict
+cp -f system/controlDict.pimple system/controlDict
+# Drop stale face flux so pimpleFoam recomputes phi = fvc::flux(U) on updated face areas,
+# and prune older reconstructed time dirs (keeping 0 and {last_time_str}).
+rm -f "{last_time_str}/phi" "{last_time_str}/phi.gz"
+rm -rf "{last_time_str}/uniform"
+for d in $(foamListTimes 2>/dev/null || true); do
+    if [ "$d" != "0" ] && [ "$d" != "{last_time_str}" ]; then
+        rm -rf "$d"
+    fi
+done
+{decomp_block}"""
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -710,9 +962,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-dt", type=float, default=0.001)
     ap.add_argument("--outer", type=int, default=2)
     ap.add_argument("--non-ortho", type=int, default=1)
-    ap.add_argument("--surface-stride", type=int, default=5, help="surfacePressure writeInterval in timeSteps")
+    ap.add_argument("--surface-stride", type=int, default=20, help="surfacePressure writeInterval in timeSteps")
     ap.add_argument("--ufsi-accel", choices=("aitken", "iqn_ils"), default="iqn_ils")
     ap.add_argument("--omega-init", type=float, default=0.5)
+    ap.add_argument("--iqn-max-ratio", type=float, default=1.0, help="IQN-ILS trust-region cap ||dx||/||r||")
+    ap.add_argument("--morph-mode", choices=("movemesh", "dynamic"), default="movemesh", help="Mesh morph strategy")
     ap.add_argument("--max-seg-disp", type=float, default=0.06, help="Max canopy node displacement per segment [m]")
     ap.add_argument("--max-skew", type=float, default=12.0, help="checkMesh skewness ceiling for morphing")
     ap.add_argument("--cores", type=int, default=int(os.environ.get("SLURM_NTASKS", "4")))
@@ -814,22 +1068,40 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         pms.atomic_write_json(out_dir / "ufsi_summary.json", summary)
         return summary
 
-    # Switch to unsteady dynamicMotionSolverFvMesh (displacementLaplacian) + zero 0/pointDisplacement
-    switch_case_to_unsteady_dynamic(
-        case_dir,
-        seg_s=args.seg,
-        max_co=args.max_co,
-        max_dt=args.max_dt,
-        outer=args.outer,
-        non_ortho=args.non_ortho,
-        surface_stride=args.surface_stride,
-        fabric=fabric,
-        unsteady_fabric_relax=args.unsteady_fabric_relax,
-    )
-    mmc.write_displacement(case_dir, mesh, shape0, shape0, say=lambda _s: None, time_dir="0")
+    morph_mode = str(args.morph_mode)
+    if morph_mode == "movemesh":
+        switch_case_to_unsteady_movemesh(
+            case_dir,
+            seg_s=args.seg,
+            max_co=args.max_co,
+            max_dt=args.max_dt,
+            outer=args.outer,
+            non_ortho=args.non_ortho,
+            surface_stride=args.surface_stride,
+            fabric=fabric,
+            unsteady_fabric_relax=args.unsteady_fabric_relax,
+        )
+    else:
+        switch_case_to_unsteady_dynamic(
+            case_dir,
+            seg_s=args.seg,
+            max_co=args.max_co,
+            max_dt=args.max_dt,
+            outer=args.outer,
+            non_ortho=args.non_ortho,
+            surface_stride=args.surface_stride,
+            fabric=fabric,
+            unsteady_fabric_relax=args.unsteady_fabric_relax,
+        )
+        mmc.write_displacement(case_dir, mesh, shape0, shape0, say=lambda _s: None, time_dir="0")
 
     iqn = (
-        IQNILSAccelerator(omega_init=args.omega_init, max_cols=8, qr_tol=1e-3, max_step_ratio=1.2)
+        IQNILSAccelerator(
+            omega_init=args.omega_init,
+            max_cols=8,
+            qr_tol=1e-3,
+            max_step_ratio=float(args.iqn_max_ratio),
+        )
         if args.ufsi_accel == "iqn_ils"
         else None
     )
@@ -849,17 +1121,28 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         seg_t0 = time.monotonic()
         end_t = round(t_curr + float(args.seg), 6)
         seg_log = work_dir / f"seg_{seg:03d}.log"
+        seg_script = (
+            build_movemesh_segment_script(args.cores, seg, end_t, first_segment=(seg == 1))
+            if morph_mode == "movemesh"
+            else build_segment_script(args.cores, seg, end_t, first_segment=(seg == 1))
+        )
         rc = _run_bash(
-            build_segment_script(args.cores, seg, end_t, first_segment=(seg == 1)),
+            seg_script,
             cwd=case_dir,
             env=env,
             log_path=seg_log,
             term_flag=term_flag,
         )
-        qm = parse_checkmesh_quality(case_dir / f"log.checkMesh.seg{seg:03d}")
+        qm = (
+            dict(base_qm)
+            if (morph_mode == "movemesh" and seg == 1)
+            else parse_checkmesh_quality(
+                case_dir / f"log.checkMesh.seg{(seg - 1) if morph_mode == 'movemesh' else seg:03d}"
+            )
+        )
 
         if rc != 0:
-            # Record exact displacementLaplacian breakdown point
+            # Record exact breakdown point
             morph_breakdown = {
                 "seg": seg,
                 "t_end": end_t,
@@ -878,6 +1161,7 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         m_lt = re.search(r"UFSI_LAST_TIME=(\S+)", log_txt)
         last_time_str = m_lt.group(1) if m_lt else f"{end_t:g}"
 
+        fab_seg_stats = parse_fabric_seg_log(case_dir / f"log.pimpleFoam.seg{seg:03d}")
         load, lstats = load_segment_nodal_load(case_dir, mesh, t_curr, end_t, last_time_str=last_time_str)
 
         # Keep selected VTP snapshots (every 5th segment and final); prune others to stay compact
@@ -924,18 +1208,45 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         next_pos = set_attitude(before + dx, float(args.angle), mesh.confluence[0])
         mesh.position = next_pos
         geometry_quality(mesh)
-
-        # Write total displacement from shape0 into <LAST>/pointDisplacement and update cords
-        disp_info = mmc.write_displacement(
-            case_dir,
-            mesh,
-            shape0,
-            next_pos,
-            say=lambda _s: None,
-            time_dir=last_time_str,
-        )
         write_cords(mesh, case_dir, head, pms.CORD_MM / 1000.0, pms.CORD_CD)
         np.save(frames_dir / f"seg{seg:03d}.npy", next_pos)
+
+        # Apply mesh morph for next segment
+        morph_rc = 0
+        if morph_mode == "movemesh":
+            if seg < n_seg:
+                points_orig = case_dir / "constant" / "polyMesh" / "points.orig"
+                points_cur = case_dir / "constant" / "polyMesh" / "points"
+                if points_orig.is_file():
+                    shutil.copy2(points_orig, points_cur)
+                disp_info = mmc.write_displacement(
+                    case_dir,
+                    mesh,
+                    shape0,
+                    next_pos,
+                    say=lambda _s: None,
+                    time_dir="0",
+                )
+                morph_log = work_dir / f"morph_{seg:03d}.log"
+                morph_rc = _run_bash(
+                    build_apply_movemesh_script(args.cores, seg, last_time_str),
+                    cwd=case_dir,
+                    env=env,
+                    log_path=morph_log,
+                    term_flag=term_flag,
+                )
+                qm = parse_checkmesh_quality(case_dir / f"log.checkMesh.seg{seg:03d}")
+            else:
+                disp_info = {"max_disp_m": float(np.linalg.norm(next_pos - shape0, axis=1).max())}
+        else:
+            disp_info = mmc.write_displacement(
+                case_dir,
+                mesh,
+                shape0,
+                next_pos,
+                say=lambda _s: None,
+                time_dir=last_time_str,
+            )
 
         cum_disp_mm = float(np.linalg.norm(next_pos - shape0, axis=1).max() * 1000.0)
         seg_disp_mm = float(np.linalg.norm(next_pos - before, axis=1).max() * 1000.0)
@@ -947,6 +1258,7 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
             "t_start": round(t_curr, 6),
             "t_end": end_t,
             "last_time_str": last_time_str,
+            "morph_mode": morph_mode,
             "dp_d0": dp_d0,
             "gap_mean_mm": round(gap_mm, 3),
             "seg_max_disp_mm": round(seg_disp_mm, 3),
@@ -962,44 +1274,58 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
             "min_volume": qm.get("min_volume"),
             "failed_checks": qm.get("failed_checks"),
             "elapsed_s": round(time.monotonic() - seg_t0, 2),
+            **fab_seg_stats,
             **lstats,
         }
         history.append(row)
         pms.atomic_write_json(out_dir / "ufsi_history.json", history)
+        un_tag = (
+            f" Un={fab_seg_stats['fabric_first_Un_ms']:.2f}->{fab_seg_stats['fabric_last_Un_ms']:.2f}m/s"
+            if "fabric_first_Un_ms" in fab_seg_stats
+            else ""
+        )
         print(
             f"[UFSI seg {seg:02d}/{n_seg}] t={end_t:.3f}s Cx={row['cx_total']:.4f} "
-            f"mz={row['mz_total']:+.4f} Dp/D0={dp_d0:.4f} disp={cum_disp_mm:.1f}mm "
+            f"mz={row['mz_total']:+.4f} Dp/D0={dp_d0:.4f} disp={cum_disp_mm:.1f}mm{un_tag} "
             f"nonOrtho={qm.get('max_non_ortho')} skew={qm.get('max_skewness')} "
             f"ok={qm.get('mesh_ok')} ({row['elapsed_s']:.1f}s)",
             flush=True,
         )
 
-        # Stop cleanly if checkMesh reports inverted cells or skewness ceiling exceeded
+        # Stop cleanly if moveMesh failed, inverted cells appeared, or skewness ceiling exceeded
         skew_val = qm.get("max_skewness")
-        if qm.get("has_negative_or_inverted") or (skew_val is not None and skew_val > float(args.max_skew)):
+        if (
+            morph_rc != 0
+            or qm.get("has_negative_or_inverted")
+            or (skew_val is not None and skew_val > float(args.max_skew))
+        ):
             morph_breakdown = {
                 "seg": seg,
                 "t_end": end_t,
-                "rc": 0,
-                "reason": "checkMesh_quality_ceiling_exceeded",
+                "rc": int(morph_rc),
+                "reason": "moveMesh_failed" if morph_rc != 0 else "checkMesh_quality_ceiling_exceeded",
                 "checkmesh": qm,
                 "cum_max_disp_mm": cum_disp_mm,
             }
             status = "morph_limit_reached"
-            print(f"[UFSI LIMIT] displacementLaplacian quality ceiling reached at seg {seg}!", flush=True)
+            print(f"[UFSI LIMIT] displacementLaplacian ceiling reached at seg {seg} ({morph_breakdown['reason']})!", flush=True)
             break
 
         t_curr = end_t
 
     # Second-half statistics across completed segments
     tail = history[len(history) // 2 :] if history else []
+    tail_un = [r["fabric_last_Un_ms"] for r in tail if r.get("fabric_last_Un_ms") is not None]
+    tail_flux = [r["fabric_last_flux_m3s"] for r in tail if r.get("fabric_last_flux_m3s") is not None]
     summary: dict[str, Any] = {
         "status": status,
         "rc": int(final_rc),
         "angle_deg": float(args.angle),
         "fabric": list(fabric) if fabric else None,
         "mesh_factor": float(args.mesh),
+        "morph_mode": morph_mode,
         "ufsi_accel": args.ufsi_accel,
+        "iqn_max_ratio": float(args.iqn_max_ratio),
         "n_segments_requested": n_seg,
         "segments_completed": len(history),
         "last_time_s": history[-1]["t_end"] if history else 0.0,
@@ -1031,6 +1357,8 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         "second_half_mz_std": float(np.std([r["mz_total"] for r in tail])) if tail else None,
         "second_half_dp_d0_mean": float(np.mean([r["dp_d0"] for r in tail])) if tail else None,
         "second_half_dp_d0_std": float(np.std([r["dp_d0"] for r in tail])) if tail else None,
+        "second_half_fabric_Un_ms": float(np.mean(tail_un)) if tail_un else None,
+        "second_half_fabric_flux_m3s": float(np.mean(tail_flux)) if tail_flux else None,
         "elapsed_s": round(time.monotonic() - t_start, 2),
     }
     pms.atomic_write_json(out_dir / "ufsi_summary.json", summary)
