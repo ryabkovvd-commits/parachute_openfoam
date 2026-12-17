@@ -551,16 +551,35 @@ def switch_case_to_unsteady_movemesh(
     surface_stride: int,
     fabric: tuple[float, float] | None,
     unsteady_fabric_relax: float,
+    turb_model: str = "ras",
 ) -> None:
     """Configure pure staticFvMesh pimpleFoam for segments, with one-shot moveMesh between segments.
 
     Eliminates per-timestep meshWave/displacementLaplacian overhead (~10x speedup) AND avoids
     applying an entire segment's displacement in a single ~0.2 ms sub-step (which previously
     caused a spurious ~90 m/s impulsive wall-kick force spike and Courant collapse).
+    When ``turb_model == "ddes"``, switches Phase 1 to ``kOmegaSSTDDES`` (``maxDeltaxyz``)
+    to resolve large-scale wake unsteadiness and canopy breathing.
     """
     dyn = case / "constant" / "dynamicMeshDict"
     if dyn.exists():
         dyn.unlink()
+    if turb_model == "ddes":
+        write_text(
+            case / "constant" / "turbulenceProperties",
+            head("dictionary", "turbulenceProperties", "constant")
+            + """
+simulationType LES;
+LES
+{
+    LESModel        kOmegaSSTDDES;
+    turbulence      on;
+    printCoeffs     on;
+    delta           maxDeltaxyz;
+    maxDeltaxyzCoeffs { deltaCoeff 1; }
+}
+""",
+        )
     write_text(
         case / "system" / "fvSchemes",
         head("dictionary", "fvSchemes", "system")
@@ -975,6 +994,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--omega-init", type=float, default=0.5)
     ap.add_argument("--iqn-max-ratio", type=float, default=1.0, help="IQN-ILS trust-region cap ||dx||/||r||")
     ap.add_argument("--morph-mode", choices=("movemesh", "dynamic"), default="movemesh", help="Mesh morph strategy")
+    ap.add_argument("--turb", choices=("ras", "ddes"), default="ras", help="Phase 1 unsteady turbulence model (URANS kOmegaSST vs kOmegaSSTDDES)")
     ap.add_argument("--max-seg-disp", type=float, default=0.06, help="Max canopy node displacement per segment [m]")
     ap.add_argument("--max-skew", type=float, default=12.0, help="checkMesh skewness ceiling for morphing")
     ap.add_argument("--cores", type=int, default=int(os.environ.get("SLURM_NTASKS", "4")))
@@ -1027,6 +1047,9 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
             "angle_deg": float(args.angle),
             "fabric": list(fabric) if fabric else None,
             "mesh_factor": float(args.mesh),
+            "wake_d0": float(args.wake),
+            "morph_mode": str(args.morph_mode),
+            "turb_model": str(args.turb),
             "n_segments": n_seg,
             "seg_s": float(args.seg),
             "duration_s": round(n_seg * float(args.seg), 6),
@@ -1034,7 +1057,7 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
             "cores": int(args.cores),
         }
         pms.atomic_write_json(out_dir / "ufsi_summary.json", summary)
-        print(f"[DRY-RUN] Prepared unsteady_morph_fsi case in {case_dir}", flush=True)
+        print(f"[DRY-RUN] Prepared unsteady_morph_fsi ({args.turb}) case in {case_dir}", flush=True)
         return summary
 
     term_flag = {"triggered": False}
@@ -1054,7 +1077,7 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.monotonic()
     print(
         f"[UFSI PHASE 0] Mesh + steady warm-up ({args.warmup_iters} iters, mesh={args.mesh:g}, "
-        f"alpha={args.angle:g} deg, fabric={fabric})",
+        f"wake={args.wake:g}, turb={args.turb}, alpha={args.angle:g} deg, fabric={fabric})",
         flush=True,
     )
     rc0 = _run_bash(
@@ -1088,8 +1111,11 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
             surface_stride=args.surface_stride,
             fabric=fabric,
             unsteady_fabric_relax=args.unsteady_fabric_relax,
+            turb_model=args.turb,
         )
     else:
+        if args.turb == "ddes":
+            raise ValueError("--turb=ddes requires --morph-mode=movemesh")
         switch_case_to_unsteady_dynamic(
             case_dir,
             seg_s=args.seg,
@@ -1325,13 +1351,38 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
     tail = history[len(history) // 2 :] if history else []
     tail_un = [r["fabric_last_Un_ms"] for r in tail if r.get("fabric_last_Un_ms") is not None]
     tail_flux = [r["fabric_last_flux_m3s"] for r in tail if r.get("fabric_last_flux_m3s") is not None]
+
+    def _fft_peak_hz(rows: list[dict[str, Any]], key: str) -> float | None:
+        if len(rows) < 6:
+            return None
+        ts = np.asarray([float(r["t_end"]) for r in rows], dtype=float)
+        vs = np.asarray([float(r[key]) for r in rows], dtype=float)
+        if not np.all(np.isfinite(vs)) or float(np.std(vs)) < 1e-12:
+            return None
+        dt_u = float(np.median(np.diff(ts)))
+        if dt_u <= 0.0:
+            return None
+        sig = vs - vs.mean()
+        spec = np.abs(np.fft.rfft(sig))
+        freqs = np.fft.rfftfreq(len(sig), d=dt_u)
+        if len(freqs) <= 1:
+            return None
+        return float(freqs[int(np.argmax(spec[1:]) + 1)])
+
+    cx_freq = _fft_peak_hz(tail, "cx_total")
+    mz_freq = _fft_peak_hz(tail, "mz_total")
+    dp_freq = _fft_peak_hz(tail, "dp_d0")
+    dp_strouhal = float(dp_freq * pms.D0 / pms.SPEED) if dp_freq is not None else None
+
     summary: dict[str, Any] = {
         "status": status,
         "rc": int(final_rc),
         "angle_deg": float(args.angle),
         "fabric": list(fabric) if fabric else None,
         "mesh_factor": float(args.mesh),
+        "wake_d0": float(args.wake),
         "morph_mode": morph_mode,
+        "turb_model": str(args.turb),
         "ufsi_accel": args.ufsi_accel,
         "iqn_max_ratio": float(args.iqn_max_ratio),
         "n_segments_requested": n_seg,
@@ -1365,6 +1416,10 @@ def run_unsteady_morph_fsi(args: argparse.Namespace) -> dict[str, Any]:
         "second_half_mz_std": float(np.std([r["mz_total"] for r in tail])) if tail else None,
         "second_half_dp_d0_mean": float(np.mean([r["dp_d0"] for r in tail])) if tail else None,
         "second_half_dp_d0_std": float(np.std([r["dp_d0"] for r in tail])) if tail else None,
+        "second_half_cx_freq_hz": cx_freq,
+        "second_half_mz_freq_hz": mz_freq,
+        "second_half_dp_freq_hz": dp_freq,
+        "second_half_dp_strouhal": dp_strouhal,
         "second_half_fabric_Un_ms": float(np.mean(tail_un)) if tail_un else None,
         "second_half_fabric_flux_m3s": float(np.mean(tail_flux)) if tail_flux else None,
         "elapsed_s": round(time.monotonic() - t_start, 2),
