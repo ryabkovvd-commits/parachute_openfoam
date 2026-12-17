@@ -64,6 +64,26 @@ K_IN = 1.5 * (TURB_INTENSITY * pms.SPEED) ** 2
 OMEGA_IN = math.sqrt(K_IN) / ((0.09 ** 0.25) * pms.TURBULENCE_LENGTH)
 
 
+def flow_scales(speed: float = pms.SPEED) -> dict[str, float]:
+    """Compute dynamic pressure, kinematic q, and freestream turbulence scales for a given speed."""
+    v = float(speed)
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"Invalid speed={speed!r}")
+    kin = 0.5 * v * v
+    q = pms.RHO * kin
+    k_in = 1.5 * (TURB_INTENSITY * v) ** 2
+    omega_in = math.sqrt(k_in) / ((0.09 ** 0.25) * pms.TURBULENCE_LENGTH)
+    eps_in = (0.09 ** 0.75) * (k_in ** 1.5) / pms.TURBULENCE_LENGTH
+    return {
+        "speed": v,
+        "q": q,
+        "kin": kin,
+        "k_in": k_in,
+        "omega_in": omega_in,
+        "eps_in": eps_in,
+    }
+
+
 def rysev_to_porous_baffle_coeffs(
     D_fab: float,
     Cw: float,
@@ -81,6 +101,34 @@ def rysev_to_porous_baffle_coeffs(
     return D_of, I_of, float(length)
 
 
+def format_porous_coeff(
+    val_target: float,
+    *,
+    val_start: float | None = None,
+    ramp_iters: int = 0,
+) -> str:
+    """Format a porousBafflePressure ``D`` or ``I`` Function1 entry.
+
+    For stiff low-permeability fabrics (< 120 CFM), ramping ``D(t)`` and ``I(t)`` smoothly in
+    log-space via OpenFOAM's native ``Function1 table`` over iterations ``0..ramp_iters``
+    eliminates the iteration-1 startup shock while keeping ``D`` and ``I`` strictly constant
+    at ``val_target`` for all iterations ``>= ramp_iters``.
+    """
+    if int(ramp_iters) <= 0 or val_start is None or val_target <= val_start * 1.05:
+        return f"{val_target:.10g}"
+    n_steps = 10
+    pts: list[tuple[int, float]] = [(0, float(val_start))]
+    ratio = float(val_target) / float(val_start)
+    for k in range(1, n_steps + 1):
+        frac = k / n_steps
+        t_k = int(round(frac * int(ramp_iters)))
+        v_k = float(val_start) * (ratio ** frac)
+        pts.append((t_k, v_k))
+    pts.append((1000000, float(val_target)))
+    body = " ".join(f"({t} {v:.10g})" for t, v in pts)
+    return f"table ( {body} )"
+
+
 def write_zero_fields(
     case: Path,
     *,
@@ -88,9 +136,13 @@ def write_zero_fields(
     I_of: float,
     length: float,
     jump_relax: float,
+    speed: float = pms.SPEED,
+    ras_model: str = "kOmegaSST",
+    ramp_iters: int = 0,
 ) -> None:
-    """Write ``0/{U,p,k,omega,nut}`` for coupled cyclic ``porousBafflePressure``."""
-    vec = f"(0 0 {pms.SPEED:.6f})"
+    """Write ``0/{U,p,k,omega|epsilon,nut}`` for coupled cyclic ``porousBafflePressure``."""
+    fs = flow_scales(speed)
+    vec = f"(0 0 {fs['speed']:.6f})"
     umf.write_text(
         case / "0" / "U",
         umf.head("volVectorField", "U", "0")
@@ -105,11 +157,14 @@ boundaryField
 }}
 """,
     )
+    D_base, I_base, _ = rysev_to_porous_baffle_coeffs(pms.BASE_D, pms.BASE_CW, length=length)
+    d_entry = format_porous_coeff(D_of, val_start=min(D_of, D_base), ramp_iters=ramp_iters)
+    i_entry = format_porous_coeff(I_of, val_start=min(I_of, I_base), ramp_iters=ramp_iters)
     patch_p = (
         f"        type            porousBafflePressure;\n"
         f"        patchType       cyclic;\n"
-        f"        D               {D_of:.10g};\n"
-        f"        I               {I_of:.10g};\n"
+        f"        D               {d_entry};\n"
+        f"        I               {i_entry};\n"
         f"        length          {length:.10g};\n"
         f"        uniformJump     false;\n"
         f"        relax           {jump_relax:.6g};\n"
@@ -139,29 +194,51 @@ boundaryField
         umf.head("volScalarField", "k", "0")
         + f"""
 dimensions [0 2 -2 0 0 0 0];
-internalField uniform {K_IN:.6g};
+internalField uniform {fs['k_in']:.6g};
 boundaryField
 {{
-    farfield {{ type freestream; freestreamValue uniform {K_IN:.6g}; }}
+    farfield {{ type freestream; freestreamValue uniform {fs['k_in']:.6g}; }}
     canopy {{ type cyclic; }}
     canopy_slave {{ type cyclic; }}
 }}
 """,
     )
-    umf.write_text(
-        case / "0" / "omega",
-        umf.head("volScalarField", "omega", "0")
-        + f"""
+    if ras_model == "realizableKE":
+        umf.write_text(
+            case / "0" / "epsilon",
+            umf.head("volScalarField", "epsilon", "0")
+            + f"""
+dimensions [0 2 -3 0 0 0 0];
+internalField uniform {fs['eps_in']:.6g};
+boundaryField
+{{
+    farfield {{ type freestream; freestreamValue uniform {fs['eps_in']:.6g}; }}
+    canopy {{ type cyclic; }}
+    canopy_slave {{ type cyclic; }}
+}}
+""",
+        )
+        old_om = case / "0" / "omega"
+        if old_om.exists():
+            old_om.unlink()
+    else:
+        umf.write_text(
+            case / "0" / "omega",
+            umf.head("volScalarField", "omega", "0")
+            + f"""
 dimensions [0 0 -1 0 0 0 0];
-internalField uniform {OMEGA_IN:.6g};
+internalField uniform {fs['omega_in']:.6g};
 boundaryField
 {{
-    farfield {{ type freestream; freestreamValue uniform {OMEGA_IN:.6g}; }}
+    farfield {{ type freestream; freestreamValue uniform {fs['omega_in']:.6g}; }}
     canopy {{ type cyclic; }}
     canopy_slave {{ type cyclic; }}
 }}
 """,
-    )
+        )
+        old_ep = case / "0" / "epsilon"
+        if old_ep.exists():
+            old_ep.unlink()
     umf.write_text(
         case / "0" / "nut",
         umf.head("volScalarField", "nut", "0")
@@ -193,6 +270,9 @@ def write_case_dicts(
     jump_relax: float,
     wake_d0: float = 0.0,
     stl_subdivide: int = 12,
+    speed: float = pms.SPEED,
+    ras_model: str = "kOmegaSST",
+    ramp_iters: int = 0,
 ) -> None:
     """Stage mesh dicts, createBafflesDict, steady RANS solver dicts, cords, and 0.orig/ fields."""
     centre = mesh.position[:CANOPY_NODES].mean(axis=0)
@@ -307,7 +387,7 @@ baffles
     umf.write_text(
         case / "constant" / "turbulenceProperties",
         umf.head("dictionary", "turbulenceProperties", "constant")
-        + "\nsimulationType RAS;\nRAS { RASModel kOmegaSST; turbulence on; printCoeffs on; }\n",
+        + f"\nsimulationType RAS;\nRAS {{ RASModel {ras_model}; turbulence on; printCoeffs on; }}\n",
     )
     umf.write_text(
         case / "system" / "fvSchemes",
@@ -318,6 +398,7 @@ gradSchemes { default cellLimited Gauss linear 1; }
 divSchemes { default none; div(phi,U) bounded Gauss linearUpwind grad(U);
   div(phi,k) bounded Gauss limitedLinear 1;
   div(phi,omega) bounded Gauss limitedLinear 1;
+  div(phi,epsilon) bounded Gauss limitedLinear 1;
   div((nuEff*dev2(T(grad(U))))) Gauss linear; }
 laplacianSchemes { default Gauss linear limited corrected 0.33; }
 interpolationSchemes { default linear; }
@@ -332,7 +413,7 @@ wallDist { method meshWave; }
 solvers
 {{
     p {{ solver GAMG; tolerance 1e-6; relTol 0.01; smoother GaussSeidel; }}
-    "(U|k|omega)" {{ solver PBiCGStab; preconditioner DILU; tolerance 1e-8; relTol 0.1; }}
+    "(U|k|omega|epsilon)" {{ solver PBiCGStab; preconditioner DILU; tolerance 1e-8; relTol 0.1; }}
 }}
 SIMPLE {{ nNonOrthogonalCorrectors {int(non_ortho)}; consistent yes; }}
 relaxationFactors {{ equations {{ ".*" {eq_relax:g}; }} }}
@@ -398,7 +479,10 @@ functions
     write_cords(mesh, case, umf.head, pms.CORD_MM / 1000.0, pms.CORD_CD)
 
     # Write clean 0.orig/ template so the bash runner copies it into 0/ AFTER createBaffles -overwrite
-    write_zero_fields(case, D_of=D_of, I_of=I_of, length=length, jump_relax=jump_relax)
+    write_zero_fields(
+        case, D_of=D_of, I_of=I_of, length=length, jump_relax=jump_relax,
+        speed=speed, ras_model=ras_model, ramp_iters=ramp_iters,
+    )
     orig = case / "0.orig"
     if orig.exists():
         shutil.rmtree(orig)
@@ -555,7 +639,7 @@ rm -rf 0
 createBaffles -overwrite                 > log.createBaffles 2>&1  || exit 16
 rm -rf 0
 cp -r 0.orig 0
-test -f 0/p && test -f 0/U && test -f 0/k && test -f 0/omega && test -f 0/nut || exit 16
+test -f 0/p && test -f 0/U && test -f 0/k && test -f 0/nut && (test -f 0/omega || test -f 0/epsilon) || exit 16
 checkMesh -allTopology -allGeometry      > log.checkMesh 2>&1      || true
 {decomp}{solve}
 {post}"""
@@ -578,8 +662,12 @@ def analyze_baffle_vtp(
     Cw: float,
     p_field: str = "p",
     u_field: str = "U",
+    speed: float = pms.SPEED,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Compute canopy pressure loads, exact Rysev jump-law check, and 5-band meridian-tau zones."""
+    fs = flow_scales(speed)
+    q_dyn = fs["q"]
+    kin_q = fs["kin"]
     orig_arrays = vtp.arrays
     avail_m = orig_arrays(vtp_dir / "master.vtp")
     avail_s = orig_arrays(vtp_dir / "slave.vtp")
@@ -605,8 +693,8 @@ def analyze_baffle_vtp(
     if not paired.any():
         raise ValueError(f"No paired baffle faces in {vtp_dir}")
 
-    cp_m = p_m / KIN
-    cp_s = p_s[mate] / KIN
+    cp_m = p_m / kin_q
+    cp_s = p_s[mate] / kin_q
     dcp = cp_m - cp_s
 
     anchor = mesh.position[mesh.confluence[0]]
@@ -630,9 +718,9 @@ def analyze_baffle_vtp(
     dcp_oriented = cp_in - cp_out
 
     # Aerodynamic forces & moments about confluence (invariant to master/slave orientation)
-    face_f = (dcp * a_m * Q)[:, None] * n_m
+    face_f = (dcp * a_m * q_dyn)[:, None] * n_m
     face_m = np.cross(c_m - anchor, face_f)
-    qs = Q * pms.S0
+    qs = q_dyn * pms.S0
     qsd = qs * pms.D0
     dcx = face_f[:, 2] / qs
     dcy = face_f[:, 0] / qs
@@ -725,8 +813,9 @@ def analyze_baffle_vtp(
     return summary, bands
 
 
-def read_latest_cord_coeffs(case: Path, mesh: Any) -> dict[str, float]:
+def read_latest_cord_coeffs(case: Path, mesh: Any, *, speed: float = pms.SPEED) -> dict[str, float]:
     """Read latest available cordDrag output in ``postProcessing/cords/``."""
+    q_dyn = flow_scales(speed)["q"]
     cords_root = case / "postProcessing" / "cords"
     if not cords_root.is_dir():
         return {"cord_cx": 0.0, "cord_cy": 0.0, "cord_mz": 0.0}
@@ -748,7 +837,7 @@ def read_latest_cord_coeffs(case: Path, mesh: Any) -> dict[str, float]:
         anchor = mesh.position[mesh.confluence[0]]
         ctot = cord_load.sum(axis=0)
         cmom = np.cross(mesh.position - anchor, cord_load).sum(axis=0)
-        qs = Q * pms.S0
+        qs = q_dyn * pms.S0
         return {
             "cord_cx": float(ctot[2] / qs),
             "cord_cy": float(ctot[0] / qs),
@@ -800,8 +889,12 @@ def analyze_ddes_timeseries(
     avg_start: float,
     cord_coeffs: dict[str, float],
     prune_intermediate_vtp: bool = True,
+    speed: float = pms.SPEED,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fast rigid-mesh extraction of Cx(t), Cy(t), mz(t), Un(t), flux(t) across all DDES snapshots."""
+    fs = flow_scales(speed)
+    q_dyn = fs["q"]
+    kin_q = fs["kin"]
     sp_root = case / "postProcessing" / "surfacePressure"
     if not sp_root.is_dir():
         return [], {}
@@ -832,14 +925,14 @@ def analyze_ddes_timeseries(
     outward_dot = np.einsum("ij,ij->i", n_m, c_m - rim_pt)
     sign_out = 1.0 if (np.average(outward_dot[paired], weights=a_m[paired]) >= 0.0) else -1.0
 
-    # Precompute linear weights: F_face = dcp * (a_m * Q) * n_m
-    qs = Q * pms.S0
+    # Precompute linear weights: F_face = dcp * (a_m * q_dyn) * n_m
+    qs = q_dyn * pms.S0
     qsd = qs * pms.D0
-    w_cx = (a_m[paired] * Q * n_m[paired, 2]) / qs
-    w_cy = (a_m[paired] * Q * n_m[paired, 0]) / qs
+    w_cx = (a_m[paired] * q_dyn * n_m[paired, 2]) / qs
+    w_cy = (a_m[paired] * q_dyn * n_m[paired, 0]) / qs
     r_m = c_m[paired] - anchor
     cross_y = r_m[:, 2] * n_m[paired, 0] - r_m[:, 0] * n_m[paired, 2]
-    w_mz = (a_m[paired] * Q * cross_y) / qsd
+    w_mz = (a_m[paired] * q_dyn * cross_y) / qsd
     a_paired = a_m[paired]
     n_paired = n_m[paired]
     area_tot = max(float(a_paired.sum()), 1e-30)
@@ -854,7 +947,7 @@ def analyze_ddes_timeseries(
         as_d = vtp.arrays(d / "slave.vtp")
         pm = np.asarray(am_d["p"], dtype=np.float64).ravel()
         ps = np.asarray(as_d["p"], dtype=np.float64).ravel()
-        dcp_p = (pm[paired] - ps[mate[paired]]) / KIN
+        dcp_p = (pm[paired] - ps[mate[paired]]) / kin_q
         cx_c = float(np.dot(dcp_p, w_cx))
         cy_c = float(np.dot(dcp_p, w_cy))
         mz_c = float(np.dot(dcp_p, w_mz))
@@ -906,7 +999,7 @@ def analyze_ddes_timeseries(
                 if len(freqs) > 1:
                     peak_i = int(np.argmax(spec[1:]) + 1)
                     dom_freq = float(freqs[peak_i])
-                    dom_sh = float(dom_freq * pms.D0 / pms.SPEED)
+                    dom_sh = float(dom_freq * pms.D0 / fs["speed"])
 
     # Max Courant number from log.pimpleFoam.ddes
     max_co = None
@@ -947,11 +1040,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--angle", type=float, required=True)
     ap.add_argument("--fabric", required=True, help="D_fab,Cw Rysev fabric pair")
     ap.add_argument("--mode", choices=("rans", "ddes"), default="rans")
+    ap.add_argument("--speed", type=float, default=pms.SPEED, help="Freestream velocity [m/s]")
+    ap.add_argument("--ras-model", choices=("kOmegaSST", "realizableKE"), default="kOmegaSST")
     ap.add_argument("--mesh", type=float, default=1.25)
     ap.add_argument("--wake", type=float, default=0.0)
     ap.add_argument("--iters", type=int, default=2400, help="Steady RANS iterations (or DDES warm-up iters)")
     ap.add_argument("--eq-relax", type=float, default=0.5)
     ap.add_argument("--jump-relax", type=float, default=0.02, help="fixedJumpFvPatchField relax in 0/p")
+    ap.add_argument("--ramp-iters", type=int, default=0, help="Optional Function1 table log-ramp iterations for stiff low-CFM fabrics")
     ap.add_argument("--non-ortho", type=int, default=2)
     ap.add_argument("--ddes-duration", type=float, default=2.0)
     ap.add_argument("--ddes-avg-start", type=float, default=1.0)
@@ -975,6 +1071,12 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
     parts = [float(x) for x in args.fabric.split(",")]
     if len(parts) != 2:
         raise ValueError(f"Expected --fabric=D,Cw, got {args.fabric!r}")
+    if args.mode == "ddes" and args.ras_model != "kOmegaSST":
+        raise ValueError(f"DDES mode requires --ras-model=kOmegaSST for warm-up, got {args.ras_model!r}")
+    if args.mode == "ddes" and int(args.ramp_iters) > 0:
+        raise ValueError("--ramp-iters is only supported for steady RANS (DDES resets time to t=0..T)")
+    if int(args.ramp_iters) < 0 or (int(args.ramp_iters) > 0 and int(args.ramp_iters) >= int(args.iters)):
+        raise ValueError(f"--ramp-iters ({args.ramp_iters}) must be 0 or < --iters ({args.iters})")
     D_fab, Cw = parts
     D_of, I_of, length = rysev_to_porous_baffle_coeffs(D_fab, Cw)
 
@@ -1001,6 +1103,9 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         jump_relax=args.jump_relax,
         wake_d0=args.wake,
         stl_subdivide=2 if args.dry_run else 12,
+        speed=args.speed,
+        ras_model=args.ras_model,
+        ramp_iters=args.ramp_iters,
     )
 
     if args.dry_run:
@@ -1008,6 +1113,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "dry_run",
             "rc": 0,
             "mode": args.mode,
+            "ras_model": args.ras_model,
+            "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
             "D_fab": D_fab,
             "Cw": Cw,
@@ -1016,6 +1123,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "length": length,
             "jump_relax": float(args.jump_relax),
             "eq_relax": float(args.eq_relax),
+            "ramp_iters": int(args.ramp_iters),
             "mesh_factor": float(args.mesh),
             "wake_d0": float(args.wake),
             "iters": int(args.iters),
@@ -1041,9 +1149,9 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.monotonic()
     print(
-        f"[PB START] mode={args.mode} alpha={args.angle:g} deg | D_fab={D_fab:g} Cw={Cw:g} -> "
-        f"D_OF={D_of:.6g} I_OF={I_of:.6g} jump_relax={args.jump_relax:g} eq_relax={args.eq_relax:g} "
-        f"mesh={args.mesh:g} wake={args.wake:g} iters={args.iters}",
+        f"[PB START] mode={args.mode} ras={args.ras_model} V={args.speed:g}m/s alpha={args.angle:g} deg | "
+        f"D_fab={D_fab:g} Cw={Cw:g} -> D_OF={D_of:.6g} I_OF={I_of:.6g} jump_relax={args.jump_relax:g} "
+        f"eq_relax={args.eq_relax:g} mesh={args.mesh:g} wake={args.wake:g} iters={args.iters}",
         flush=True,
     )
 
@@ -1060,6 +1168,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "timeout_sigterm" if term_flag["triggered"] else "failed",
             "rc": int(rc_rans),
             "mode": args.mode,
+            "ras_model": args.ras_model,
+            "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
             "D_fab": D_fab,
             "Cw": Cw,
@@ -1081,8 +1191,10 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         if not tdirs:
             raise RuntimeError(f"Missing surfacePressure VTP in {sp_root}")
         vtp_dir = tdirs[-1]
-        zsum, zbands = analyze_baffle_vtp(mesh, vtp_dir, angle_deg=args.angle, D_fab=D_fab, Cw=Cw)
-        cords = read_latest_cord_coeffs(case_dir, mesh)
+        zsum, zbands = analyze_baffle_vtp(
+            mesh, vtp_dir, angle_deg=args.angle, D_fab=D_fab, Cw=Cw, speed=args.speed
+        )
+        cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed)
         flux_tail = parse_surface_field_tail(case_dir, "canopyFlux")
         pm_tail = parse_surface_field_tail(case_dir, "pMaster")
         ps_tail = parse_surface_field_tail(case_dir, "pSlave")
@@ -1101,6 +1213,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "ok",
             "rc": 0,
             "mode": "rans",
+            "ras_model": args.ras_model,
+            "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
             "D_fab": D_fab,
             "Cw": Cw,
@@ -1109,6 +1223,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "length": length,
             "jump_relax": float(args.jump_relax),
             "eq_relax": float(args.eq_relax),
+            "ramp_iters": int(args.ramp_iters),
             "iters": int(args.iters),
             "cells": qm.get("cells"),
             "checkmesh": qm,
@@ -1167,6 +1282,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "timeout_sigterm" if term_flag["triggered"] else "failed",
             "rc": int(rc_ddes),
             "mode": "ddes",
+            "ras_model": args.ras_model,
+            "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
             "D_fab": D_fab,
             "Cw": Cw,
@@ -1179,13 +1296,14 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         pms.atomic_write_json(out_dir / "porous_baffle_summary.json", summary)
         return summary
 
-    cords = read_latest_cord_coeffs(case_dir, mesh)
+    cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed)
     ts_rows, drep = analyze_ddes_timeseries(
         case_dir,
         mesh,
         avg_start=args.ddes_avg_start,
         cord_coeffs=cords,
         prune_intermediate_vtp=True,
+        speed=args.speed,
     )
     if ts_rows:
         with (out_dir / "ddes_timeseries.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -1206,7 +1324,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             pf = "pMean" if "pMean" in avail else "p"
             uf = "UMean" if "UMean" in avail else "U"
             zsum, zbands = analyze_baffle_vtp(
-                mesh, mdirs[-1], angle_deg=args.angle, D_fab=D_fab, Cw=Cw, p_field=pf, u_field=uf
+                mesh, mdirs[-1], angle_deg=args.angle, D_fab=D_fab, Cw=Cw,
+                p_field=pf, u_field=uf, speed=args.speed,
             )
             pms.atomic_write_json(out_dir / "porosity_zones.json", {"summary": zsum, "bands": zbands})
             with (out_dir / "porosity_zones.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -1235,6 +1354,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         "status": "ok",
         "rc": 0,
         "mode": "ddes",
+        "ras_model": args.ras_model,
+        "speed_ms": float(args.speed),
         "angle_deg": float(args.angle),
         "D_fab": D_fab,
         "Cw": Cw,
