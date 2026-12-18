@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Deep-analysis 24-task cluster campaign for the 6 m2 closed circular parachute.
+"""Deep-analysis 40-task cluster campaign for the 6 m2 closed circular parachute.
 
-Single-sbatch 24-task Slurm array (`--array=0-23%3`, <= 3 nodes x 72 cores = 216 cores max)
-covering six complementary research blocks without duplicating completed 9590 / 9748 cases:
+Single-sbatch 40-task Slurm array (`--array=0-39%3`, <= 3 nodes x 72 cores = 216 cores max)
+covering nine complementary research blocks without duplicating completed 9590 / 9748 cases:
 
   Block 1 (0..5,   cfm)       : Full permeability bifurcation curve on native coupled cyclic
                                 ``porousBafflePressure`` RANS (alpha=30 deg, m=1.25, Function1
                                 table ramp on stiff fabrics): 20, 30, 60, 90, 180, 400 CFM
                                 (completes 9-point curve 0..400 CFM with 9590 0 CFM and 9748 120/274 CFM).
-  Block 2 (6..11,  polar)     : Complete angular polars c_x, c_y, m_z(alpha) on native
+  Block 2 (6..11,  polar)     : Angular polars c_x, c_y, m_z(alpha) on native
                                 ``porousBafflePressure`` RANS for 120 CFM (10, 20, 45 deg) and
-                                274 CFM / 56011P (10, 20, 45 deg) — with 9748 (0, 30 deg) yields
-                                full 0..45 deg polars for alpha_stable and (dm_z/dalpha)_0.
+                                274 CFM / 56011P (10, 20, 45 deg).
   Block 3 (12..15, verif)     : Formal numerical & physical verification at 274 CFM, 30 deg:
                                 3-grid Roache GCI (m=1.00 and m=1.50 paired with 9748 m=1.25),
                                 alternative turbulence model (realizableKE vs kOmegaSST), and
@@ -28,6 +27,18 @@ covering six complementary research blocks without duplicating completed 9590 / 
                                 (``unsteady_morph_fsi.py --morph-mode movemesh --turb ddes
                                 --wake 2.0``) at impermeable 0 deg (T=2.0 s) and 30 deg (T=1.5 s)
                                 to test self-sustained canopy breathing vs URANS damping in 9748.
+  Block 7 (24..32, ext_env)   : Extended flight envelope & reference controls: 120 CFM 0/50/60 deg,
+                                274 CFM 50/60 deg (complete 0..60 deg polars), V=6 & V=50 m/s
+                                (4-point Darcy-Forchheimer curve 6/10/30/50 m/s), no-cords wake
+                                ablation (274 CFM 30 deg), and impermeable 0 deg kOmegaSSTDDES
+                                benchmark matching pb_ddes_p274_a00.
+  Block 8 (33..34, pbfsi_ext) : Extended remeshing FSI on native ``porousBafflePressure``:
+                                pre-bifurcation 60 CFM 30 deg (ramp=300) and high-angle 274 CFM
+                                45 deg (canopy reshaping / rim-folding boundary).
+  Block 9 (35..39, geom_zone) : Causal permeability localization & geometric apex-vent ablations:
+                                crown-only (tau<0.6) vs rim-only (tau>=0.6) 274 CFM at 30 deg, and
+                                impermeable canopy with open apex vent d_v/D0=0.08 (30 deg) and
+                                d_v/D0=0.14 (30 deg and 0 deg).
 
 Automatically aggregates deep_analysis_summary.{csv,json,md}, deep_analysis_zones_summary.csv,
 deep_analysis_pbfsi_passes.csv, deep_analysis_ufsi_segments.csv and packs mail-ready outer
@@ -66,7 +77,7 @@ import porosity_moment_study as pms  # noqa: E402
 
 STUDY_DIR_NAME = "deep_analysis"
 TAG_PREFIX = "deep_analysis"
-DEEP_ANGLES: tuple[int, ...] = (0, 10, 20, 30, 45)
+DEEP_ANGLES: tuple[int, ...] = (0, 10, 20, 30, 45, 50, 60)
 
 # Updated mail-transfer ceiling: <= 40.0 MB per outer .zip (39.5 MB / 39.0 MB parts leave headroom
 # for SHA256SUMS*.txt and ZIP headers).
@@ -111,7 +122,7 @@ DEFAULT_UFSI_IQN_MAX_RATIO = 1.0
 class DeepTask:
     index: int
     task_id: str
-    group: str                  # "cfm" | "polar" | "verif" | "ddes" | "pbfsi" | "ufsi_ddes"
+    group: str                  # "cfm" | "polar" | "verif" | "ddes" | "pbfsi" | "ufsi_ddes" | "ext_env" | "pbfsi_ext" | "geom_zone"
     driver: str                 # "pb" | "pbfsi" | "ufsi2"
     mode: str                   # "rans" | "ddes" | "pbfsi" | "movemesh"
     porosity_key: str
@@ -135,6 +146,9 @@ class DeepTask:
     ufsi_duration_s: float | None
     pack_vtp_default: bool
     purpose: str
+    porosity_zone: str = "full"  # "full" | "crown" | "rim"
+    vent_ratio: float = 0.0      # open apex vent d_v/D0 (0 = closed pole)
+    use_cords: bool = True       # False disables suspension-cord fvOptions drag
 
 
 def _porosity_spec(cfm_tag: float) -> tuple[str, str, float, float | None, float | None, float]:
@@ -163,12 +177,12 @@ def build_deep_tasks(
     ufsi_duration_a00: float = DEFAULT_UFSI_DURATION_A00,
     ufsi_duration_tilt: float = DEFAULT_UFSI_DURATION_TILT,
 ) -> list[DeepTask]:
-    """Return the fixed 24-task deep-analysis matrix (indices 0..23)."""
+    """Return the fixed 40-task deep-analysis matrix (indices 0..39)."""
     if int(pbfsi_passes) < 1:
         raise ValueError(f"pbfsi_passes must be >= 1, got {pbfsi_passes!r}")
 
-    # Tuple schema:
-    # (tid, grp, drv, mode, cfm, ang, mesh, wake, speed, ras, uturb, jrel, erel, ramp, r_it, accel, passes, udur, pvtp, purp)
+    # Tuple schema (20 base fields + optional 3-tuple (porosity_zone, vent_ratio, use_cords)):
+    # (tid, grp, drv, mode, cfm, ang, mesh, wake, speed, ras, uturb, jrel, erel, ramp, r_it, accel, passes, udur, pvtp, purp, [zone, vent, cords])
     specs: list[tuple[Any, ...]] = [
         # Block 1 (0..5): Full permeability bifurcation curve on native porousBafflePressure (alpha=30 deg)
         (
@@ -225,7 +239,7 @@ def build_deep_tasks(
         (
             "pb_pol_p274_a20", "polar", "pb", "rans", 274.0, 20, 1.25, 0.0, 30.0, "kOmegaSST", None,
             0.0200, 0.50, 0, None, None, None, None, False,
-            "274 CFM (56011P) native porousBafflePressure polar at 20 deg (complete 0..45 deg polar)",
+            "274 CFM (56011P) native porousBafflePressure polar at 20 deg (complete 0..60 deg polar)",
         ),
         (
             "pb_pol_p274_a45", "polar", "pb", "rans", 274.0, 45, 1.25, 0.0, 30.0, "kOmegaSST", None,
@@ -296,6 +310,95 @@ def build_deep_tasks(
             "kOmegaSST", "ddes", None, None, 0, None, "iqn_ils", None, float(ufsi_duration_tilt), False,
             "DDES moving-mesh uFSI at impermeable 30 deg (T=1.5 s, wake=2.0 D0; vortex-shedding + flexible m_z)",
         ),
+        # Block 7 (24..32): Extended flight envelope (0..60 deg polars, V=6/50 m/s, no-cords, imp DDES 0 deg)
+        (
+            "pb_pol_p120_a00", "ext_env", "pb", "rans", 120.0, 0, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0100, 0.50, 150, None, None, None, None, False,
+            "120 CFM native porousBafflePressure at 0 deg (completes c_x(0 deg) vs CFM and full 0..60 deg polar)",
+        ),
+        (
+            "pb_pol_p120_a50", "ext_env", "pb", "rans", 120.0, 50, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0100, 0.50, 150, None, None, None, None, False,
+            "120 CFM native porousBafflePressure at 50 deg (high-angle stall / collapse boundary)",
+        ),
+        (
+            "pb_pol_p120_a60", "ext_env", "pb", "rans", 120.0, 60, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0100, 0.50, 150, None, None, None, None, False,
+            "120 CFM native porousBafflePressure at 60 deg (deep stall boundary matching 274 CFM 60 deg)",
+        ),
+        (
+            "pb_pol_p274_a50", "ext_env", "pb", "rans", 274.0, 50, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, False,
+            "274 CFM (56011P) native porousBafflePressure at 50 deg (high-angle permeable stall check)",
+        ),
+        (
+            "pb_pol_p274_a60", "ext_env", "pb", "rans", 274.0, 60, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, False,
+            "274 CFM (56011P) native porousBafflePressure at 60 deg (deep stall / rim-unloading limit)",
+        ),
+        (
+            "pb_vel_v06_p274_a30", "ext_env", "pb", "rans", 274.0, 30, 1.25, 0.0, 6.0, "kOmegaSST", None,
+            0.0100, 0.50, 0, None, None, None, None, False,
+            "Steady-descent Darcy regime at V=6 m/s (q=22 Pa; completes 4-point V=6/10/30/50 m/s curve)",
+        ),
+        (
+            "pb_vel_v50_p274_a30", "ext_env", "pb", "rans", 274.0, 30, 1.25, 0.0, 50.0, "kOmegaSST", None,
+            0.0100, 0.50, 0, None, None, None, None, False,
+            "Opening-load quadratic Forchheimer regime at V=50 m/s (q=1531 Pa; high-Re / high-dP limit)",
+        ),
+        (
+            "pb_nocords_p274_a30", "ext_env", "pb", "rans", 274.0, 30, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, False,
+            "Cord-drag ablation at 274 CFM, 30 deg (--no-cords; isolates nonlinear cord-wake coupling vs 9748/1)",
+            "full", 0.0, False,
+        ),
+        (
+            "ddes_imp_a00", "ext_env", "pb", "ddes", 0.0, 0, 1.25, float(ddes_wake), 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, True,
+            "Impermeable wall kOmegaSSTDDES at 0 deg (exact same discretization reference for pb_ddes_p274_a00)",
+        ),
+        # Block 8 (33..34): Extended remeshing FSI (pre-bifurcation 60 CFM & high-angle 274 CFM 45 deg)
+        (
+            "pbfsi_p060_a30", "pbfsi_ext", "pbfsi", "pbfsi", 60.0, 30, float(pbfsi_mesh_factor), 0.0, 30.0, "kOmegaSST", None,
+            0.0040, 0.45, 300, None, "iqn_ils", int(pbfsi_passes), None, False,
+            "Coupled remeshing FSI on porousBafflePressure at 60 CFM, 30 deg (pre-bifurcation deformable canopy; ramp=300)",
+        ),
+        (
+            "pbfsi_p274_a45", "pbfsi_ext", "pbfsi", "pbfsi", 274.0, 45, float(pbfsi_mesh_factor), 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, "iqn_ils", int(pbfsi_passes), None, False,
+            "Coupled remeshing FSI on porousBafflePressure at 274 CFM, 45 deg (high-angle reshaping / rim-folding test)",
+        ),
+        # Block 9 (35..39): Causal zonal permeability (crown vs rim) & geometric open apex vent ablations
+        (
+            "pb_zone_crown_p274_a30", "geom_zone", "pb", "rans", 274.0, 30, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0100, 0.45, 0, None, None, None, None, True,
+            "Causal ablation: ONLY crown (tau<0.6) permeable 274 CFM, skirt (tau>=0.6) impermeable wall (30 deg)",
+            "crown", 0.0, True,
+        ),
+        (
+            "pb_zone_rim_p274_a30", "geom_zone", "pb", "rans", 274.0, 30, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0100, 0.45, 0, None, None, None, None, True,
+            "Causal ablation: ONLY skirt/rim (tau>=0.6) permeable 274 CFM, crown (tau<0.6) impermeable wall (30 deg)",
+            "rim", 0.0, True,
+        ),
+        (
+            "pb_vent_008_a30", "geom_zone", "pb", "rans", 0.0, 30, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, False,
+            "Geometric porosity: impermeable canopy with open apex vent d_v/D0=0.08 (lambda_v~0.66%, 30 deg)",
+            "full", 0.08, True,
+        ),
+        (
+            "pb_vent_014_a30", "geom_zone", "pb", "rans", 0.0, 30, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, True,
+            "Geometric porosity: impermeable canopy with open apex vent d_v/D0=0.14 (lambda_v~1.98%, 30 deg)",
+            "full", 0.14, True,
+        ),
+        (
+            "pb_vent_014_a00", "geom_zone", "pb", "rans", 0.0, 0, 1.25, 0.0, 30.0, "kOmegaSST", None,
+            0.0200, 0.50, 0, None, None, None, None, False,
+            "Geometric porosity: impermeable canopy with open apex vent d_v/D0=0.14 at 0 deg (c_x loss vs fabric)",
+            "full", 0.14, True,
+        ),
     ]
 
     tasks: list[DeepTask] = []
@@ -303,7 +406,8 @@ def build_deep_tasks(
         (
             tid, grp, drv, mode, cfm, ang, mesh_f, wake, spd, ras, uturb,
             jrel, erel, ramp, r_it, accel, fpass, udur, pvtp, purp,
-        ) = sp
+        ) = sp[:20]
+        pzone, vratio, ucords = sp[20:23] if len(sp) == 23 else ("full", 0.0, True)
         pkey, cmodel, actual_cfm, D, Cw, c_eff = _porosity_spec(float(cfm))
         tasks.append(
             DeepTask(
@@ -333,6 +437,9 @@ def build_deep_tasks(
                 ufsi_duration_s=udur,
                 pack_vtp_default=bool(pvtp),
                 purpose=str(purp),
+                porosity_zone=str(pzone),
+                vent_ratio=float(vratio),
+                use_cords=bool(ucords),
             )
         )
     return tasks
@@ -398,7 +505,7 @@ def ensure_deep_setup(
             ufsi_duration_tilt=ufsi_duration_tilt,
         )
         manifest = {
-            "study": "deep_analysis_24_tasks",
+            "study": "deep_analysis_40_tasks",
             "created_utc": pms.utc_now(),
             "D0": pms.D0,
             "S0": pms.S0,
@@ -471,7 +578,11 @@ def build_deep_command(
     n_cores = int(cores if cores is not None else os.environ.get("SLURM_NTASKS", "72"))
 
     if task.driver == "pb":
-        if task.D is None or task.Cw is None:
+        if task.canopy_model == "wall":
+            fab_str = "0,0"
+        elif task.D is not None and task.Cw is not None:
+            fab_str = f"{task.D:.6g},{task.Cw:.6g}"
+        else:
             raise ValueError(f"porousBafflePressure task {task.task_id} requires D and Cw")
         jrel = task.jump_relax if jump_relax_override is None else float(jump_relax_override)
         erel = task.eq_relax if eq_relax_override is None else float(eq_relax_override)
@@ -489,7 +600,7 @@ def build_deep_command(
             "--work-dir", str(case_dir),
             "--seed", str(seed_path),
             "--angle", str(task.angle_deg),
-            "--fabric", f"{task.D:.6g},{task.Cw:.6g}",
+            "--fabric", fab_str,
             "--mode", task.mode,
             "--speed", f"{task.speed_ms:g}",
             "--ras-model", task.ras_model,
@@ -501,6 +612,12 @@ def build_deep_command(
             "--non-ortho", "2",
             "--cores", str(n_cores),
         ]
+        if task.porosity_zone != "full":
+            cmd.extend(["--porosity-zone", task.porosity_zone])
+        if task.vent_ratio > 0.0:
+            cmd.extend(["--vent-ratio", f"{task.vent_ratio:g}"])
+        if not task.use_cords:
+            cmd.append("--no-cords")
         if task.mode == "rans" and task.ramp_iters > 0:
             cmd.extend(["--ramp-iters", str(int(task.ramp_iters))])
         if task.mode == "ddes":
@@ -520,7 +637,7 @@ def build_deep_command(
             raise ValueError(f"pbfsi task {task.task_id} missing fabric/passes/accel")
         jrel = task.jump_relax if jump_relax_override is None else float(jump_relax_override)
         erel = task.eq_relax if eq_relax_override is None else float(eq_relax_override)
-        return [
+        cmd = [
             python_exe,
             "-B",
             "-u",
@@ -546,6 +663,9 @@ def build_deep_command(
             "--max-step-disp", f"{pbfsi_max_step_disp:g}",
             "--cores", str(n_cores),
         ]
+        if task.ramp_iters > 0:
+            cmd.extend(["--ramp-iters", str(int(task.ramp_iters))])
+        return cmd
 
     if task.driver == "ufsi2":
         if task.accel is None or task.ufsi_duration_s is None:
@@ -845,7 +965,7 @@ def run_deep_task(
 
 
 def collect_deep_study(study_root: Path) -> dict[str, Any]:
-    """Aggregate all 24 tasks across 6 blocks into CSV, JSON, and Markdown tables."""
+    """Aggregate all 40 tasks across 9 blocks into CSV, JSON, and Markdown tables."""
     tasks = build_deep_tasks()
     summary_rows: list[dict[str, Any]] = []
     zone_rows: list[dict[str, Any]] = []
@@ -906,6 +1026,9 @@ def collect_deep_study(study_root: Path) -> dict[str, Any]:
             "driver": task.driver,
             "mode": task.mode,
             "target_cfm": round(task.target_cfm, 2),
+            "porosity_zone": task.porosity_zone,
+            "vent_ratio": task.vent_ratio,
+            "cords_enabled": task.use_cords,
             "angle_deg": task.angle_deg,
             "mesh_factor": task.mesh_factor,
             "wake_d0": task.wake_d0,
@@ -920,6 +1043,14 @@ def collect_deep_study(study_root: Path) -> dict[str, Any]:
             "cy": cy_v,
             "mz": mz_v,
             "mz_std": mz_sd,
+            "wetted_area_m2": psum.get("wetted_area_m2") or zsum.get("wetted_area_m2"),
+            "porous_area_m2": psum.get("porous_area_m2") or zsum.get("porous_area_m2"),
+            "wall_area_m2": psum.get("wall_area_m2") or zsum.get("wall_area_m2"),
+            "cx_porous": psum.get("cx_porous") or zsum.get("cx_porous"),
+            "mz_porous": psum.get("mz_porous") or zsum.get("mz_porous"),
+            "cx_wall": psum.get("cx_wall") or zsum.get("cx_wall"),
+            "mz_wall": psum.get("mz_wall") or zsum.get("mz_wall"),
+            "vent_area_fraction": psum.get("vent_area_fraction"),
             "mean_Un_ms": un_v,
             "flux_m3s": fl_v,
             "law_median_rel_err": lerr,
@@ -1042,12 +1173,12 @@ def collect_deep_study(study_root: Path) -> dict[str, Any]:
         return "-" if v is None else format(float(v), spec)
 
     md = [
-        "# Deep-Analysis 24-Task Campaign Summary",
+        "# Deep-Analysis 40-Task Campaign Summary",
         "",
         f"- Generated UTC: `{payload['created_utc']}`",
         f"- Completed (OK / morph_limit_reached): **{payload['n_ok']} / {payload['n_tasks']}**",
         "",
-        "| # | Task | Group | Mode | CFM | alpha | m | V | Status | c_x | m_z (std) | Un m/s | FSI / uFSI note |",
+        "| # | Task | Group | Mode | CFM | alpha | m | V | Status | c_x | m_z (std) | Un m/s | Notes |",
         "|---:|---|---|---|---:|---:|---:|---:|---|---:|---|---:|---|",
     ]
     for r in summary_rows:
@@ -1058,6 +1189,12 @@ def collect_deep_study(study_root: Path) -> dict[str, Any]:
             note = f"{r['ufsi_segments']}seg, disp={fmt(r['ufsi_max_disp_mm'], '.1f')}mm, sk={fmt(r['ufsi_max_skewness'], '.2f')}"
         elif r["ddes_freq_hz"] is not None:
             note = f"f={fmt(r['ddes_freq_hz'], '.2f')}Hz (Sh={fmt(r['ddes_strouhal'], '.3f')})"
+        elif r["porosity_zone"] != "full":
+            note = f"zone={r['porosity_zone']}"
+        elif r["vent_ratio"] > 0.0:
+            note = f"vent={r['vent_ratio']:.2f} D0"
+        elif not r["cords_enabled"]:
+            note = "no-cords"
         else:
             note = r["ras_model"]
         md.append(
@@ -1097,7 +1234,7 @@ def want_file_deep(
     ):
         if pp_keep in rel_posix:
             return True
-    if name in {"master.vtp", "slave.vtp"} and (
+    if name in {"master.vtp", "slave.vtp", "master_wall.vtp", "slave_wall.vtp"} and (
         "/postProcessing/surfacePressure/" in rel_posix
         or "/postProcessing/surfacePressureMean/" in rel_posix
         or "/out/final_vtp/" in rel_posix
@@ -1370,7 +1507,7 @@ def finalize_deep_and_maybe_pack(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Deep-analysis 24-task cluster campaign")
+    ap = argparse.ArgumentParser(description="Deep-analysis 40-task cluster campaign")
     ap.add_argument("--repo", default=str(HERE.parent))
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--job-id", default=os.environ.get("SLURM_ARRAY_JOB_ID", "local"))
@@ -1436,7 +1573,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Deep-analysis cluster campaign ({len(tasks)} tasks, mail ceiling <= {args.limit_bytes/1e6:.1f} MB):")
         for t in tasks:
             if t.driver == "pb":
-                info = f"pb {t.mode} m={t.mesh_factor:g} V={t.speed_ms:g} {t.ras_model}"
+                extras = []
+                if t.porosity_zone != "full":
+                    extras.append(f"zone={t.porosity_zone}")
+                if t.vent_ratio > 0.0:
+                    extras.append(f"vent={t.vent_ratio:g}")
+                if not t.use_cords:
+                    extras.append("no-cords")
+                ex_s = (" " + " ".join(extras)) if extras else ""
+                info = f"pb {t.mode} m={t.mesh_factor:g} V={t.speed_ms:g} {t.ras_model}{ex_s}"
             elif t.driver == "pbfsi":
                 info = f"pbfsi {t.fsi_passes}p ({t.accel}) m={t.mesh_factor:g}"
             else:
