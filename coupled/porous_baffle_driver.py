@@ -49,6 +49,7 @@ if str(HERE) not in sys.path:
 
 from cords import read_cord_load, write_cords  # noqa: E402
 from nos6_geometry import closed_circular, export_closed_surface  # noqa: E402
+from parafoil.inflation.exchange import _smooth_grid  # noqa: E402
 import porosity_moment_study as pms  # noqa: E402
 from run_guard import geometry_quality  # noqa: E402
 import unsteady_morph_fsi as umf  # noqa: E402
@@ -129,6 +130,192 @@ def format_porous_coeff(
     return f"table ( {body} )"
 
 
+def _append_quad_facets(
+    lines: list[str],
+    grid: np.ndarray,
+    row_start: int,
+    row_end: int,
+    nominal_diameter: float,
+) -> float:
+    """Append outward-wound STL facets for smooth grid strips ``row_start .. row_end - 1``."""
+    cols = grid.shape[1]
+    area = 0.0
+    tol = 1e-16 * (float(nominal_diameter) ** 2)
+    for i in range(row_start, row_end):
+        r0 = grid[i]
+        r1 = grid[i + 1]
+        for j in range(cols):
+            jn = (j + 1) % cols
+            q0, q1, q2, q3 = r0[j], r0[jn], r1[jn], r1[j]
+            for v0, v1, v2 in ((q0, q2, q1), (q0, q3, q2)):
+                n = np.cross(v1 - v0, v2 - v0)
+                mag = float(np.linalg.norm(n))
+                if not math.isfinite(mag) or mag <= tol:
+                    raise ValueError("Degenerate STL triangle in canopy strip")
+                area += 0.5 * mag
+                n = n / mag
+                lines.append(f"  facet normal {n[0]:.6e} {n[1]:.6e} {n[2]:.6e}")
+                lines.append("    outer loop")
+                lines.append(f"      vertex {v0[0]:.6e} {v0[1]:.6e} {v0[2]:.6e}")
+                lines.append(f"      vertex {v1[0]:.6e} {v1[1]:.6e} {v1[2]:.6e}")
+                lines.append(f"      vertex {v2[0]:.6e} {v2[1]:.6e} {v2[2]:.6e}")
+                lines.append("    endloop")
+                lines.append("  endfacet")
+    return area
+
+
+def _append_pole_fan_facets(lines: list[str], crown: np.ndarray, pole: np.ndarray) -> float:
+    """Append outward-wound STL facets closing the polar crown to the movable pole node."""
+    area = 0.0
+    cols = len(crown)
+    for j in range(cols):
+        first = crown[j]
+        second = crown[(j + 1) % cols]
+        n = np.cross(first - pole, second - pole)
+        mag = float(np.linalg.norm(n))
+        if not math.isfinite(mag) or mag == 0.0:
+            raise ValueError("Degenerate STL triangle at the pole")
+        area += 0.5 * mag
+        n = n / mag
+        lines.append(f"  facet normal {n[0]:.6e} {n[1]:.6e} {n[2]:.6e}")
+        lines.append("    outer loop")
+        lines.append(f"      vertex {pole[0]:.6e} {pole[1]:.6e} {pole[2]:.6e}")
+        lines.append(f"      vertex {first[0]:.6e} {first[1]:.6e} {first[2]:.6e}")
+        lines.append(f"      vertex {second[0]:.6e} {second[1]:.6e} {second[2]:.6e}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    return area
+
+
+def export_canopy_stl(
+    mesh: Any,
+    path: Path,
+    *,
+    subdivide: int = 12,
+    vent_ratio: float = 0.0,
+    porosity_zone: str = "full",
+    zone_tau_split: float = 0.6,
+) -> dict[str, Any]:
+    """Export canopy STL supporting closed pole, open apex vent, or multi-region zonal porosity."""
+    if int(subdivide) < 2:
+        raise ValueError(f"subdivide must be >= 2, got {subdivide!r}")
+    if porosity_zone not in {"full", "crown", "rim"}:
+        raise ValueError(f"Unsupported porosity_zone={porosity_zone!r}")
+    vr = float(vent_ratio)
+    if not math.isfinite(vr) or vr < 0.0 or vr >= 0.45:
+        raise ValueError(f"vent_ratio must be in [0, 0.45), got {vent_ratio!r}")
+    tsplit = float(zone_tau_split)
+    if not math.isfinite(tsplit) or not (0.1 <= tsplit <= 0.9):
+        raise ValueError(f"zone_tau_split must be in [0.1, 0.9], got {zone_tau_split!r}")
+    if vr > 0.0 and porosity_zone != "full":
+        raise ValueError("Cannot combine --vent-ratio > 0 with zonal --porosity-zone")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if vr == 0.0 and porosity_zone == "full":
+        export_closed_surface(mesh, path, subdivide=int(subdivide))
+        return {
+            "porosity_zone": "full",
+            "zone_tau_split": None,
+            "zone_tau_actual": None,
+            "vent_ratio_target": 0.0,
+            "vent_ratio_actual": 0.0,
+            "vent_diameter_m": 0.0,
+            "vent_area_m2": 0.0,
+            "vent_area_fraction": 0.0,
+            "multi_region": False,
+        }
+
+    grid = _smooth_grid(mesh, int(subdivide))
+    rows = grid.shape[0]
+    pole = mesh.position[-1]
+    pole_pt = mesh.position[:GORES].mean(axis=0)
+    rim_pt = mesh.position[mesh.skirt].mean(axis=0)
+    pole_to_rim = rim_pt - pole_pt
+    height = max(float(np.linalg.norm(pole_to_rim)), 1e-12)
+    u_pr = pole_to_rim / height
+
+    if vr > 0.0:
+        d_ratios: list[float] = []
+        d_means: list[float] = []
+        for i in range(rows):
+            rel = grid[i] - pole_pt
+            axial = rel @ u_pr
+            rad = np.linalg.norm(rel - axial[:, None] * u_pr[None, :], axis=1)
+            dm = float(2.0 * rad.mean())
+            d_means.append(dm)
+            d_ratios.append(dm / pms.D0)
+        start_row = int(np.argmin(np.abs(np.asarray(d_ratios) - vr)))
+        start_row = min(start_row, rows - 2)
+        lines = ["solid canopy"]
+        surf_area = _append_quad_facets(lines, grid, start_row, rows - 1, mesh.nominal_diameter)
+        lines.append("endsolid canopy")
+        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        d_act = d_means[start_row]
+        vent_area = math.pi * (0.5 * d_act) ** 2
+        return {
+            "porosity_zone": "full",
+            "zone_tau_split": None,
+            "zone_tau_actual": None,
+            "vent_ratio_target": vr,
+            "vent_ratio_actual": round(d_act / pms.D0, 5),
+            "vent_diameter_m": round(d_act, 5),
+            "vent_area_m2": round(vent_area, 5),
+            "vent_area_fraction": round(vent_area / pms.S0, 5),
+            "vent_start_row": start_row,
+            "canopy_stl_area_m2": round(surf_area, 5),
+            "multi_region": False,
+        }
+
+    # Zonal permeability split: two separate abutting STLs (canopy_porous.stl and canopy_wall.stl)
+    # sharing the exact smooth ring grid[split_row], so snappyHexMesh creates two distinct top-level
+    # faceZones (canopyFaces and canopyWallFaces) with mutually exclusive nearest-hit assignment.
+    tau_means = np.array([float(np.mean(((grid[i] - pole_pt) @ u_pr) / height)) for i in range(rows)])
+    interior_idx = np.arange(1, rows - 1)
+    split_row = int(interior_idx[int(np.argmin(np.abs(tau_means[interior_idx] - tsplit)))])
+
+    crown_lines: list[str] = []
+    crown_area = _append_pole_fan_facets(crown_lines, grid[0], pole)
+    crown_area += _append_quad_facets(crown_lines, grid, 0, split_row, mesh.nominal_diameter)
+
+    rim_lines: list[str] = []
+    rim_area = _append_quad_facets(rim_lines, grid, split_row, rows - 1, mesh.nominal_diameter)
+
+    if porosity_zone == "crown":
+        porous_lines, wall_lines = crown_lines, rim_lines
+        porous_area, wall_area = crown_area, rim_area
+    else:
+        porous_lines, wall_lines = rim_lines, crown_lines
+        porous_area, wall_area = rim_area, crown_area
+
+    porous_path = path.parent / "canopy_porous.stl"
+    wall_path = path.parent / "canopy_wall.stl"
+    porous_path.write_text(
+        "\n".join(["solid canopy_porous", *porous_lines, "endsolid canopy_porous"]) + "\n",
+        encoding="ascii",
+    )
+    wall_path.write_text(
+        "\n".join(["solid canopy_wall", *wall_lines, "endsolid canopy_wall"]) + "\n",
+        encoding="ascii",
+    )
+    if path.exists():
+        path.unlink()
+    return {
+        "porosity_zone": porosity_zone,
+        "zone_tau_split": tsplit,
+        "zone_tau_actual": round(float(tau_means[split_row]), 5),
+        "zone_split_row": split_row,
+        "porous_stl_area_m2": round(porous_area, 5),
+        "wall_stl_area_m2": round(wall_area, 5),
+        "canopy_stl_area_m2": round(porous_area + wall_area, 5),
+        "vent_ratio_target": 0.0,
+        "vent_ratio_actual": 0.0,
+        "vent_diameter_m": 0.0,
+        "vent_area_m2": 0.0,
+        "vent_area_fraction": 0.0,
+        "multi_region": True,
+    }
+
+
 def write_zero_fields(
     case: Path,
     *,
@@ -139,119 +326,119 @@ def write_zero_fields(
     speed: float = pms.SPEED,
     ras_model: str = "kOmegaSST",
     ramp_iters: int = 0,
+    canopy_mode: str = "full_porous",
 ) -> None:
-    """Write ``0/{U,p,k,omega|epsilon,nut}`` for coupled cyclic ``porousBafflePressure``."""
+    """Write ``0/{U,p,k,omega|epsilon,nut}`` for full porous, impermeable wall, or zonal canopy."""
+    if canopy_mode not in {"full_porous", "impermeable", "zonal"}:
+        raise ValueError(f"Unsupported canopy_mode={canopy_mode!r}")
     fs = flow_scales(speed)
     vec = f"(0 0 {fs['speed']:.6f})"
+
+    has_porous = canopy_mode in {"full_porous", "zonal"}
+    wall_patches: tuple[str, ...] = (
+        ("canopy", "canopy_slave")
+        if canopy_mode == "impermeable"
+        else (("canopy_wall", "canopy_wall_slave") if canopy_mode == "zonal" else ())
+    )
+
+    u_blocks = [f"    farfield {{ type freestreamVelocity; freestreamValue uniform {vec}; }}"]
+    if has_porous:
+        u_blocks.extend(["    canopy { type cyclic; }", "    canopy_slave { type cyclic; }"])
+    for wp in wall_patches:
+        u_blocks.append(f"    {wp} {{ type noSlip; }}")
     umf.write_text(
         case / "0" / "U",
         umf.head("volVectorField", "U", "0")
-        + f"""
-dimensions [0 1 -1 0 0 0 0];
-internalField uniform {vec};
-boundaryField
-{{
-    farfield {{ type freestreamVelocity; freestreamValue uniform {vec}; }}
-    canopy {{ type cyclic; }}
-    canopy_slave {{ type cyclic; }}
-}}
-""",
+        + f"\ndimensions [0 1 -1 0 0 0 0];\ninternalField uniform {vec};\nboundaryField\n{{\n"
+        + "\n".join(u_blocks)
+        + "\n}\n",
     )
-    D_base, I_base, _ = rysev_to_porous_baffle_coeffs(pms.BASE_D, pms.BASE_CW, length=length)
-    d_entry = format_porous_coeff(D_of, val_start=min(D_of, D_base), ramp_iters=ramp_iters)
-    i_entry = format_porous_coeff(I_of, val_start=min(I_of, I_base), ramp_iters=ramp_iters)
-    patch_p = (
-        f"        type            porousBafflePressure;\n"
-        f"        patchType       cyclic;\n"
-        f"        D               {d_entry};\n"
-        f"        I               {i_entry};\n"
-        f"        length          {length:.10g};\n"
-        f"        uniformJump     false;\n"
-        f"        relax           {jump_relax:.6g};\n"
-        f"        jump            uniform 0;\n"
-        f"        value           uniform 0;\n"
-    )
+
+    p_blocks = ["    farfield { type freestreamPressure; freestreamValue uniform 0; }"]
+    if has_porous:
+        D_base, I_base, _ = rysev_to_porous_baffle_coeffs(pms.BASE_D, pms.BASE_CW, length=length)
+        d_entry = format_porous_coeff(D_of, val_start=min(D_of, D_base), ramp_iters=ramp_iters)
+        i_entry = format_porous_coeff(I_of, val_start=min(I_of, I_base), ramp_iters=ramp_iters)
+        patch_p = (
+            f"        type            porousBafflePressure;\n"
+            f"        patchType       cyclic;\n"
+            f"        D               {d_entry};\n"
+            f"        I               {i_entry};\n"
+            f"        length          {length:.10g};\n"
+            f"        uniformJump     false;\n"
+            f"        relax           {jump_relax:.6g};\n"
+            f"        jump            uniform 0;\n"
+            f"        value           uniform 0;\n"
+        )
+        p_blocks.append(f"    canopy\n    {{\n{patch_p}    }}")
+        p_blocks.append(f"    canopy_slave\n    {{\n{patch_p}    }}")
+    for wp in wall_patches:
+        p_blocks.append(f"    {wp} {{ type zeroGradient; }}")
     umf.write_text(
         case / "0" / "p",
         umf.head("volScalarField", "p", "0")
-        + f"""
-dimensions [0 2 -2 0 0 0 0];
-internalField uniform 0;
-boundaryField
-{{
-    farfield {{ type freestreamPressure; freestreamValue uniform 0; }}
-    canopy
-    {{
-{patch_p}    }}
-    canopy_slave
-    {{
-{patch_p}    }}
-}}
-""",
+        + "\ndimensions [0 2 -2 0 0 0 0];\ninternalField uniform 0;\nboundaryField\n{\n"
+        + "\n".join(p_blocks)
+        + "\n}\n",
     )
+
+    k_blocks = [f"    farfield {{ type freestream; freestreamValue uniform {fs['k_in']:.6g}; }}"]
+    if has_porous:
+        k_blocks.extend(["    canopy { type cyclic; }", "    canopy_slave { type cyclic; }"])
+    for wp in wall_patches:
+        k_blocks.append(f"    {wp} {{ type kqRWallFunction; value uniform {fs['k_in']:.6g}; }}")
     umf.write_text(
         case / "0" / "k",
         umf.head("volScalarField", "k", "0")
-        + f"""
-dimensions [0 2 -2 0 0 0 0];
-internalField uniform {fs['k_in']:.6g};
-boundaryField
-{{
-    farfield {{ type freestream; freestreamValue uniform {fs['k_in']:.6g}; }}
-    canopy {{ type cyclic; }}
-    canopy_slave {{ type cyclic; }}
-}}
-""",
+        + f"\ndimensions [0 2 -2 0 0 0 0];\ninternalField uniform {fs['k_in']:.6g};\nboundaryField\n{{\n"
+        + "\n".join(k_blocks)
+        + "\n}\n",
     )
+
     if ras_model == "realizableKE":
+        ep_blocks = [f"    farfield {{ type freestream; freestreamValue uniform {fs['eps_in']:.6g}; }}"]
+        if has_porous:
+            ep_blocks.extend(["    canopy { type cyclic; }", "    canopy_slave { type cyclic; }"])
+        for wp in wall_patches:
+            ep_blocks.append(f"    {wp} {{ type epsilonWallFunction; value uniform {fs['eps_in']:.6g}; }}")
         umf.write_text(
             case / "0" / "epsilon",
             umf.head("volScalarField", "epsilon", "0")
-            + f"""
-dimensions [0 2 -3 0 0 0 0];
-internalField uniform {fs['eps_in']:.6g};
-boundaryField
-{{
-    farfield {{ type freestream; freestreamValue uniform {fs['eps_in']:.6g}; }}
-    canopy {{ type cyclic; }}
-    canopy_slave {{ type cyclic; }}
-}}
-""",
+            + f"\ndimensions [0 2 -3 0 0 0 0];\ninternalField uniform {fs['eps_in']:.6g};\nboundaryField\n{{\n"
+            + "\n".join(ep_blocks)
+            + "\n}\n",
         )
         old_om = case / "0" / "omega"
         if old_om.exists():
             old_om.unlink()
     else:
+        om_blocks = [f"    farfield {{ type freestream; freestreamValue uniform {fs['omega_in']:.6g}; }}"]
+        if has_porous:
+            om_blocks.extend(["    canopy { type cyclic; }", "    canopy_slave { type cyclic; }"])
+        for wp in wall_patches:
+            om_blocks.append(f"    {wp} {{ type omegaWallFunction; value uniform {fs['omega_in']:.6g}; }}")
         umf.write_text(
             case / "0" / "omega",
             umf.head("volScalarField", "omega", "0")
-            + f"""
-dimensions [0 0 -1 0 0 0 0];
-internalField uniform {fs['omega_in']:.6g};
-boundaryField
-{{
-    farfield {{ type freestream; freestreamValue uniform {fs['omega_in']:.6g}; }}
-    canopy {{ type cyclic; }}
-    canopy_slave {{ type cyclic; }}
-}}
-""",
+            + f"\ndimensions [0 0 -1 0 0 0 0];\ninternalField uniform {fs['omega_in']:.6g};\nboundaryField\n{{\n"
+            + "\n".join(om_blocks)
+            + "\n}\n",
         )
         old_ep = case / "0" / "epsilon"
         if old_ep.exists():
             old_ep.unlink()
+
+    nut_blocks = ["    farfield { type calculated; value uniform 0; }"]
+    if has_porous:
+        nut_blocks.extend(["    canopy { type cyclic; }", "    canopy_slave { type cyclic; }"])
+    for wp in wall_patches:
+        nut_blocks.append(f"    {wp} {{ type nutUSpaldingWallFunction; value uniform 0; }}")
     umf.write_text(
         case / "0" / "nut",
         umf.head("volScalarField", "nut", "0")
-        + """
-dimensions [0 2 -1 0 0 0 0];
-internalField uniform 0;
-boundaryField
-{
-    farfield { type calculated; value uniform 0; }
-    canopy { type cyclic; }
-    canopy_slave { type cyclic; }
-}
-""",
+        + "\ndimensions [0 2 -1 0 0 0 0];\ninternalField uniform 0;\nboundaryField\n{\n"
+        + "\n".join(nut_blocks)
+        + "\n}\n",
     )
 
 
@@ -273,8 +460,15 @@ def write_case_dicts(
     speed: float = pms.SPEED,
     ras_model: str = "kOmegaSST",
     ramp_iters: int = 0,
-) -> None:
+    canopy_mode: str = "full_porous",
+    porosity_zone: str = "full",
+    zone_tau_split: float = 0.6,
+    vent_ratio: float = 0.0,
+    use_cords: bool = True,
+) -> dict[str, Any]:
     """Stage mesh dicts, createBafflesDict, steady RANS solver dicts, cords, and 0.orig/ fields."""
+    if canopy_mode not in {"full_porous", "impermeable", "zonal"}:
+        raise ValueError(f"Unsupported canopy_mode={canopy_mode!r}")
     centre = mesh.position[:CANOPY_NODES].mean(axis=0)
     radius = 11.0 * SCALE
     nx, ny, nz = (round(c * mesh_factor) for c in (40, 40, 64))
@@ -293,6 +487,19 @@ def write_case_dicts(
             f" radius {0.42 * pms.D0:.4f}; }}"
         )
         wake_reg = "        wakeTube { mode inside; levels ((1e15 3)); }\n"
+
+    if canopy_mode == "zonal":
+        stl_geo_block = (
+            "    canopy_porous.stl { type triSurfaceMesh; name canopy_porous; }\n"
+            "    canopy_wall.stl   { type triSurfaceMesh; name canopy_wall; }"
+        )
+        ref_surf_block = (
+            "    canopy_porous { level (3 4); faceZone canopyFaces; faceType internal; }\n"
+            "    canopy_wall   { level (3 4); faceZone canopyWallFaces; faceType internal; }"
+        )
+    else:
+        stl_geo_block = "    canopy.stl { type triSurfaceMesh; name canopy; }"
+        ref_surf_block = "    canopy { level (3 4); faceZone canopyFaces; faceType internal; }"
 
     umf.write_text(
         case / "system" / "blockMeshDict",
@@ -314,7 +521,7 @@ boundary ( farfield {{ type patch; faces (
 castellatedMesh true;  snap true;  addLayers false;
 geometry
 {{
-    canopy.stl {{ type triSurfaceMesh; name canopy; }}
+{stl_geo_block}
     nearField {{ type searchableBox; min ({-26*SCALE:.6f} {-26*SCALE:.6f} {-10*SCALE:.6f}); max ({26*SCALE:.6f} {26*SCALE:.6f} {75*SCALE:.6f}); }}
 {shape_geo}
 }}
@@ -324,7 +531,9 @@ castellatedMeshControls
     minRefinementCells 10;  maxLoadUnbalance 0.10;  nCellsBetweenLevels 3;
     features ();
     refinementSurfaces
-    {{ canopy {{ level (3 4); faceZone canopyFaces; faceType internal; }} }}
+    {{
+{ref_surf_block}
+    }}
     resolveFeatureAngle 30;
     refinementRegions
     {{
@@ -349,13 +558,30 @@ meshQualityControls {{ #includeEtc "caseDicts/meshQualityDict"
 writeFlags ();  mergeTolerance 1e-6;
 """,
     )
-    umf.write_text(
-        case / "system" / "createBafflesDict",
-        umf.head("dictionary", "createBafflesDict")
-        + """
-internalFacesOnly true;
-baffles
-{
+
+    if canopy_mode == "impermeable":
+        baffles_body = """
+    canopyBaffle
+    {
+        type        faceZone;
+        zoneName    canopyFaces;
+        patches
+        {
+            master
+            {
+                name            canopy;
+                type            wall;
+            }
+            slave
+            {
+                name            canopy_slave;
+                type            wall;
+            }
+        }
+    }
+"""
+    elif canopy_mode == "zonal":
+        baffles_body = """
     canopyBaffle
     {
         type        faceZone;
@@ -376,8 +602,52 @@ baffles
             }
         }
     }
-}
-""",
+    canopyWallBaffle
+    {
+        type        faceZone;
+        zoneName    canopyWallFaces;
+        patches
+        {
+            master
+            {
+                name            canopy_wall;
+                type            wall;
+            }
+            slave
+            {
+                name            canopy_wall_slave;
+                type            wall;
+            }
+        }
+    }
+"""
+    else:
+        baffles_body = """
+    canopyBaffle
+    {
+        type        faceZone;
+        zoneName    canopyFaces;
+        patches
+        {
+            master
+            {
+                name            canopy;
+                type            cyclic;
+                neighbourPatch  canopy_slave;
+            }
+            slave
+            {
+                name            canopy_slave;
+                type            cyclic;
+                neighbourPatch  canopy;
+            }
+        }
+    }
+"""
+    umf.write_text(
+        case / "system" / "createBafflesDict",
+        umf.head("dictionary", "createBafflesDict")
+        + f"\ninternalFacesOnly true;\nbaffles\n{{{baffles_body}}}\n",
     )
     umf.write_text(
         case / "constant" / "transportProperties",
@@ -418,6 +688,12 @@ solvers
 SIMPLE {{ nNonOrthogonalCorrectors {int(non_ortho)}; consistent yes; }}
 relaxationFactors {{ equations {{ ".*" {eq_relax:g}; }} }}
 """,
+    )
+    wall_surf_lines = (
+        "            master_wall { type patch; patches ( canopy_wall ); }\n"
+        "            slave_wall  { type patch; patches ( canopy_wall_slave ); }\n"
+        if canopy_mode == "zonal"
+        else ""
     )
     umf.write_text(
         case / "system" / "controlDict",
@@ -463,30 +739,47 @@ functions
         {{
             master {{ type patch; patches ( canopy ); }}
             slave  {{ type patch; patches ( canopy_slave ); }}
-        }}
+{wall_surf_lines}        }}
     }}
 }}
 """,
     )
+    baffle_constraint = (
+        "\nconstraints { baffles { type preserveBaffles; } }\n"
+        if canopy_mode in {"impermeable", "zonal"}
+        else ""
+    )
     umf.write_text(
         case / "system" / "decomposeParDict",
         umf.head("dictionary", "decomposeParDict", "system")
-        + f"\nnumberOfSubdomains {int(cores)};\nmethod scotch;\n",
+        + f"\nnumberOfSubdomains {int(cores)};\nmethod scotch;{baffle_constraint}\n",
     )
 
     (case / "constant" / "triSurface").mkdir(parents=True, exist_ok=True)
-    export_closed_surface(mesh, case / "constant" / "triSurface" / "canopy.stl", subdivide=int(stl_subdivide))
-    write_cords(mesh, case, umf.head, pms.CORD_MM / 1000.0, pms.CORD_CD)
+    geom_meta = export_canopy_stl(
+        mesh,
+        case / "constant" / "triSurface" / "canopy.stl",
+        subdivide=int(stl_subdivide),
+        vent_ratio=vent_ratio,
+        porosity_zone=porosity_zone,
+        zone_tau_split=zone_tau_split,
+    )
+    fv_opt = case / "constant" / "fvOptions"
+    if use_cords:
+        write_cords(mesh, case, umf.head, pms.CORD_MM / 1000.0, pms.CORD_CD)
+    elif fv_opt.exists():
+        fv_opt.unlink()
 
     # Write clean 0.orig/ template so the bash runner copies it into 0/ AFTER createBaffles -overwrite
     write_zero_fields(
         case, D_of=D_of, I_of=I_of, length=length, jump_relax=jump_relax,
-        speed=speed, ras_model=ras_model, ramp_iters=ramp_iters,
+        speed=speed, ras_model=ras_model, ramp_iters=ramp_iters, canopy_mode=canopy_mode,
     )
     orig = case / "0.orig"
     if orig.exists():
         shutil.rmtree(orig)
     shutil.copytree(case / "0", orig)
+    return geom_meta
 
 
 def switch_case_to_ddes(
@@ -499,6 +792,7 @@ def switch_case_to_ddes(
     max_dt: float,
     outer: int,
     non_ortho: int,
+    canopy_mode: str = "full_porous",
 ) -> None:
     """Configure unsteady kOmegaSSTDDES (pimpleFoam) with fieldAverage + time-resolved VTP sampling."""
     umf.write_text(
@@ -554,6 +848,12 @@ PIMPLE
 relaxationFactors {{ equations {{ ".*" 1; }} }}
 """,
     )
+    wall_surf_lines = (
+        "            master_wall { type patch; patches ( canopy_wall ); }\n"
+        "            slave_wall  { type patch; patches ( canopy_wall_slave ); }\n"
+        if canopy_mode == "zonal"
+        else ""
+    )
     init_dt = min(max_dt / 10.0, 1e-4)
     umf.write_text(
         case / "system" / "controlDict",
@@ -595,7 +895,7 @@ functions
         {{
             master {{ type patch; patches ( canopy ); }}
             slave  {{ type patch; patches ( canopy_slave ); }}
-        }}
+{wall_surf_lines}        }}
     }}
     surfacePressureMean
     {{
@@ -606,7 +906,7 @@ functions
         {{
             master {{ type patch; patches ( canopy ); }}
             slave  {{ type patch; patches ( canopy_slave ); }}
-        }}
+{wall_surf_lines}        }}
     }}
 }}
 """,
@@ -653,6 +953,72 @@ def build_ddes_script(cores: int) -> str:
     return f"set -eo pipefail\n{decomp}{solve}\n"
 
 
+def _read_baffle_pair(
+    vtp_dir: Path,
+    master_name: str,
+    slave_name: str,
+    *,
+    p_field: str,
+    u_field: str,
+    rim_pt: np.ndarray,
+    kin_q: float,
+) -> dict[str, Any]:
+    """Read and geometrically pair one master/slave VTP baffle patch pair."""
+    orig_arrays = vtp.arrays
+    m_path = vtp_dir / master_name
+    s_path = vtp_dir / slave_name
+    avail_m = orig_arrays(m_path)
+    avail_s = orig_arrays(s_path)
+    if p_field not in avail_m or p_field not in avail_s:
+        raise ValueError(
+            f"Field {p_field!r} not in {vtp_dir} ({master_name}={sorted(avail_m)}, {slave_name}={sorted(avail_s)})"
+        )
+
+    def _reader(path: Path) -> dict[str, Any]:
+        data = orig_arrays(path)
+        data["p"] = data[p_field]
+        return data
+
+    try:
+        vtp.arrays = _reader
+        c_m, a_m, n_m, p_m = vtp.faces_of(m_path)
+        c_s, _, _, p_s = vtp.faces_of(s_path)
+    finally:
+        vtp.arrays = orig_arrays
+
+    mate = vtp.nearest(c_m, c_s)
+    back = vtp.nearest(c_s, c_m)
+    dist = np.linalg.norm(c_m - c_s[mate], axis=1)
+    paired = (dist <= 1e-4) & (back[mate] == np.arange(len(c_m)))
+    if not paired.any():
+        raise ValueError(f"No paired baffle faces for {master_name}/{slave_name} in {vtp_dir}")
+
+    cp_m = p_m / kin_q
+    cp_s = p_s[mate] / kin_q
+    dcp = cp_m - cp_s
+    outward_dot = np.einsum("ij,ij->i", n_m, c_m - rim_pt)
+    master_is_inside = bool(np.average(outward_dot[paired], weights=a_m[paired]) >= 0.0)
+    cp_in = cp_m if master_is_inside else cp_s
+    cp_out = cp_s if master_is_inside else cp_m
+    dcp_oriented = cp_in - cp_out
+
+    return {
+        "c": c_m,
+        "a": a_m,
+        "n": n_m,
+        "p_m": p_m,
+        "p_s_mate": p_s[mate],
+        "paired": paired,
+        "dcp": dcp,
+        "cp_in": cp_in,
+        "cp_out": cp_out,
+        "dcp_oriented": dcp_oriented,
+        "master_is_inside": master_is_inside,
+        "u_m": np.asarray(avail_m[u_field], dtype=np.float64) if u_field in avail_m else None,
+        "total_area": float(a_m.sum()),
+    }
+
+
 def analyze_baffle_vtp(
     mesh: Any,
     vtp_dir: Path,
@@ -664,38 +1030,15 @@ def analyze_baffle_vtp(
     u_field: str = "U",
     speed: float = pms.SPEED,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Compute canopy pressure loads, exact Rysev jump-law check, and 5-band meridian-tau zones."""
+    """Compute canopy pressure loads, exact Rysev jump-law check, and 5-band meridian-tau zones.
+
+    Supports full porous baffles (``master.vtp``/``slave.vtp``), pure impermeable wall baffles
+    (``D_fab == Cw == 0``), and zonal porous+wall canopies (adding ``master_wall.vtp``/``slave_wall.vtp``).
+    """
     fs = flow_scales(speed)
     q_dyn = fs["q"]
     kin_q = fs["kin"]
-    orig_arrays = vtp.arrays
-    avail_m = orig_arrays(vtp_dir / "master.vtp")
-    avail_s = orig_arrays(vtp_dir / "slave.vtp")
-    if p_field not in avail_m or p_field not in avail_s:
-        raise ValueError(f"Field {p_field!r} not in {vtp_dir} (master={sorted(avail_m)}, slave={sorted(avail_s)})")
-
-    def _reader(path: Path) -> dict[str, Any]:
-        data = orig_arrays(path)
-        data["p"] = data[p_field]
-        return data
-
-    try:
-        vtp.arrays = _reader
-        c_m, a_m, n_m, p_m = vtp.faces_of(vtp_dir / "master.vtp")
-        c_s, a_s, n_s, p_s = vtp.faces_of(vtp_dir / "slave.vtp")
-    finally:
-        vtp.arrays = orig_arrays
-
-    mate = vtp.nearest(c_m, c_s)
-    back = vtp.nearest(c_s, c_m)
-    dist = np.linalg.norm(c_m - c_s[mate], axis=1)
-    paired = (dist <= 1e-4) & (back[mate] == np.arange(len(c_m)))
-    if not paired.any():
-        raise ValueError(f"No paired baffle faces in {vtp_dir}")
-
-    cp_m = p_m / kin_q
-    cp_s = p_s[mate] / kin_q
-    dcp = cp_m - cp_s
+    impermeable = (float(D_fab) == 0.0 and float(Cw) == 0.0)
 
     anchor = mesh.position[mesh.confluence[0]]
     canopy_pts = mesh.position[:CANOPY_NODES]
@@ -704,18 +1047,51 @@ def analyze_baffle_vtp(
     pole_to_rim = rim_pt - pole_pt
     height = max(float(np.linalg.norm(pole_to_rim)), 1e-12)
     u_pr = pole_to_rim / height
-    tau = np.clip(((c_m - pole_pt) @ u_pr) / height, 0.0, 1.0)
 
+    main_pair = _read_baffle_pair(
+        vtp_dir, "master.vtp", "slave.vtp",
+        p_field=p_field, u_field=u_field, rim_pt=rim_pt, kin_q=kin_q,
+    )
+    has_wall_pair = (vtp_dir / "master_wall.vtp").is_file() and (vtp_dir / "slave_wall.vtp").is_file()
+    wall_pair = (
+        _read_baffle_pair(
+            vtp_dir, "master_wall.vtp", "slave_wall.vtp",
+            p_field=p_field, u_field=u_field, rim_pt=rim_pt, kin_q=kin_q,
+        )
+        if has_wall_pair
+        else None
+    )
+
+    if wall_pair is not None:
+        c_m = np.vstack((main_pair["c"], wall_pair["c"]))
+        a_m = np.concatenate((main_pair["a"], wall_pair["a"]))
+        n_m = np.vstack((main_pair["n"], wall_pair["n"]))
+        paired = np.concatenate((main_pair["paired"], wall_pair["paired"]))
+        dcp = np.concatenate((main_pair["dcp"], wall_pair["dcp"]))
+        cp_in = np.concatenate((main_pair["cp_in"], wall_pair["cp_in"]))
+        cp_out = np.concatenate((main_pair["cp_out"], wall_pair["cp_out"]))
+        dcp_oriented = np.concatenate((main_pair["dcp_oriented"], wall_pair["dcp_oriented"]))
+        n_main = len(main_pair["c"])
+        is_main = np.zeros(len(c_m), dtype=bool)
+        is_main[:n_main] = True
+        total_area_all = main_pair["total_area"] + wall_pair["total_area"]
+    else:
+        c_m = main_pair["c"]
+        a_m = main_pair["a"]
+        n_m = main_pair["n"]
+        paired = main_pair["paired"]
+        dcp = main_pair["dcp"]
+        cp_in = main_pair["cp_in"]
+        cp_out = main_pair["cp_out"]
+        dcp_oriented = main_pair["dcp_oriented"]
+        is_main = np.ones(len(c_m), dtype=bool)
+        total_area_all = main_pair["total_area"]
+
+    tau = np.clip(((c_m - pole_pt) @ u_pr) / height, 0.0, 1.0)
     theta = math.radians(float(angle_deg))
     e1 = np.array([math.cos(theta), 0.0, -math.sin(theta)], dtype=np.float64)
     half_width = max(float(np.max(np.abs((mesh.position[mesh.skirt] - rim_pt) @ e1))), 1e-12)
     xi = ((c_m - rim_pt) @ e1) / half_width
-
-    outward_dot = np.einsum("ij,ij->i", n_m, c_m - rim_pt)
-    master_is_inside = bool(np.average(outward_dot[paired], weights=a_m[paired]) >= 0.0)
-    cp_in = cp_m if master_is_inside else cp_s
-    cp_out = cp_s if master_is_inside else cp_m
-    dcp_oriented = cp_in - cp_out
 
     # Aerodynamic forces & moments about confluence (invariant to master/slave orientation)
     face_f = (dcp * a_m * q_dyn)[:, None] * n_m
@@ -726,29 +1102,63 @@ def analyze_baffle_vtp(
     dcy = face_f[:, 0] / qs
     dmz = face_m[:, 1] / qsd
 
-    def wavg(vals: np.ndarray, m: np.ndarray) -> float | None:
-        if not m.any() or float(a_m[m].sum()) <= 0.0:
+    def wavg(vals: np.ndarray, m: np.ndarray, weights: np.ndarray = a_m) -> float | None:
+        if not m.any() or float(weights[m].sum()) <= 0.0:
             return None
-        return float(np.average(vals[m], weights=a_m[m]))
+        return float(np.average(vals[m], weights=weights[m]))
 
-    # Velocity / flux and Rysev pressure-jump verification
+    # Velocity / flux and Rysev pressure-jump verification over the main (porous) patch pair
     flow_stats: dict[str, Any] = {}
-    if u_field in avail_m:
-        u_m = np.asarray(avail_m[u_field], dtype=np.float64)
-        # Positive normal velocity flows from inside to outside
-        sign_out = 1.0 if master_is_inside else -1.0
-        un = sign_out * np.einsum("ij,ij->i", u_m, n_m)
-        dp_kin_obs = (p_m - p_s[mate]) * sign_out
-        dp_kin_law = D_fab * un + Cw * np.abs(un) * un
-        rel_err = np.abs(dp_kin_obs[paired] - dp_kin_law[paired]) / np.maximum(np.abs(dp_kin_law[paired]), 1.0)
-        flow_stats = {
-            "mean_Un_ms": wavg(un, paired),
-            "max_abs_Un_ms": float(np.max(np.abs(un[paired]))),
-            "flux_m3s": float(np.sum(un[paired] * a_m[paired])),
-            "mean_dp_kin_obs": wavg(dp_kin_obs, paired),
-            "mean_dp_kin_law": wavg(dp_kin_law, paired),
-            "law_median_rel_err": float(np.median(rel_err)),
-        }
+    mp_paired = main_pair["paired"]
+    mp_a = main_pair["a"]
+    if main_pair["u_m"] is not None:
+        sign_out = 1.0 if main_pair["master_is_inside"] else -1.0
+        un = sign_out * np.einsum("ij,ij->i", main_pair["u_m"], main_pair["n"])
+        dp_kin_obs = (main_pair["p_m"] - main_pair["p_s_mate"]) * sign_out
+        if impermeable:
+            flow_stats = {
+                "mean_Un_ms": wavg(un, mp_paired, mp_a),
+                "max_abs_Un_ms": float(np.max(np.abs(un[mp_paired]))),
+                "flux_m3s": float(np.sum(un[mp_paired] * mp_a[mp_paired])),
+                "mean_dp_kin_obs": wavg(dp_kin_obs, mp_paired, mp_a),
+                "mean_dp_kin_law": None,
+                "law_median_rel_err": None,
+            }
+        else:
+            dp_kin_law = D_fab * un + Cw * np.abs(un) * un
+            rel_err = np.abs(dp_kin_obs[mp_paired] - dp_kin_law[mp_paired]) / np.maximum(
+                np.abs(dp_kin_law[mp_paired]), 1.0
+            )
+            flow_stats = {
+                "mean_Un_ms": wavg(un, mp_paired, mp_a),
+                "max_abs_Un_ms": float(np.max(np.abs(un[mp_paired]))),
+                "flux_m3s": float(np.sum(un[mp_paired] * mp_a[mp_paired])),
+                "mean_dp_kin_obs": wavg(dp_kin_obs, mp_paired, mp_a),
+                "mean_dp_kin_law": wavg(dp_kin_law, mp_paired, mp_a),
+                "law_median_rel_err": float(np.median(rel_err)),
+            }
+
+    main_paired_area = float(mp_a[mp_paired].sum())
+    wall_paired_area = (
+        float(wall_pair["a"][wall_pair["paired"]].sum())
+        if wall_pair is not None
+        else (main_paired_area if impermeable else 0.0)
+    )
+    porous_paired_area = 0.0 if impermeable else main_paired_area
+
+    zonal_load_stats: dict[str, Any] = {
+        "porous_area_m2": porous_paired_area,
+        "wall_area_m2": wall_paired_area,
+    }
+    if wall_pair is not None:
+        m_por = paired & is_main
+        m_wal = paired & (~is_main)
+        zonal_load_stats.update({
+            "cx_porous": float(dcx[m_por].sum()),
+            "mz_porous": float(dmz[m_por].sum()),
+            "cx_wall": float(dcx[m_wal].sum()),
+            "mz_wall": float(dmz[m_wal].sum()),
+        })
 
     wind_all = paired & (xi >= 0.0)
     lee_all = paired & (xi < 0.0)
@@ -760,9 +1170,9 @@ def analyze_baffle_vtp(
     summary = {
         "n_faces": int(len(c_m)),
         "wetted_area_m2": float(a_m[paired].sum()),
-        "paired_area_fraction": float(a_m[paired].sum() / max(float(a_m.sum()), 1e-30)),
+        "paired_area_fraction": float(a_m[paired].sum() / max(total_area_all, 1e-30)),
         "unpaired_faces": int((~paired).sum()),
-        "master_is_inside": master_is_inside,
+        "master_is_inside": main_pair["master_is_inside"],
         "p_field": p_field,
         "u_field": u_field,
         "cx_canopy": float(dcx[paired].sum()),
@@ -789,6 +1199,7 @@ def analyze_baffle_vtp(
         "cp_in_leeward_rim": wavg(cp_in, lee_rim),
         "cp_out_leeward_rim": wavg(cp_out, lee_rim),
         "dcp_leeward_rim": wavg(dcp_oriented, lee_rim),
+        **zonal_load_stats,
         **flow_stats,
     }
 
@@ -1038,10 +1449,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--seed", required=True)
     ap.add_argument("--angle", type=float, required=True)
-    ap.add_argument("--fabric", required=True, help="D_fab,Cw Rysev fabric pair")
+    ap.add_argument("--fabric", required=True, help="D_fab,Cw Rysev fabric pair (or 0,0 for impermeable wall baffle)")
     ap.add_argument("--mode", choices=("rans", "ddes"), default="rans")
     ap.add_argument("--speed", type=float, default=pms.SPEED, help="Freestream velocity [m/s]")
     ap.add_argument("--ras-model", choices=("kOmegaSST", "realizableKE"), default="kOmegaSST")
+    ap.add_argument("--porosity-zone", choices=("full", "crown", "rim"), default="full", help="Spatial permeability zone")
+    ap.add_argument("--zone-tau-split", type=float, default=0.6, help="Meridian tau boundary between crown and rim")
+    ap.add_argument("--vent-ratio", type=float, default=0.0, help="Open apex vent diameter ratio d_v/D0 (0 = closed pole)")
+    ap.add_argument("--no-cords", action="store_true", help="Disable suspension-cord fvOptions drag source")
     ap.add_argument("--mesh", type=float, default=1.25)
     ap.add_argument("--wake", type=float, default=0.0)
     ap.add_argument("--iters", type=int, default=2400, help="Steady RANS iterations (or DDES warm-up iters)")
@@ -1078,7 +1493,18 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
     if int(args.ramp_iters) < 0 or (int(args.ramp_iters) > 0 and int(args.ramp_iters) >= int(args.iters)):
         raise ValueError(f"--ramp-iters ({args.ramp_iters}) must be 0 or < --iters ({args.iters})")
     D_fab, Cw = parts
-    D_of, I_of, length = rysev_to_porous_baffle_coeffs(D_fab, Cw)
+    impermeable = (D_fab == 0.0 and Cw == 0.0)
+    if impermeable:
+        if args.porosity_zone != "full":
+            raise ValueError("Impermeable --fabric=0,0 cannot be combined with zonal --porosity-zone")
+        if int(args.ramp_iters) > 0:
+            raise ValueError("Impermeable --fabric=0,0 does not use --ramp-iters")
+        D_of, I_of, length = 0.0, 0.0, 1.0
+        canopy_mode = "impermeable"
+    else:
+        D_of, I_of, length = rysev_to_porous_baffle_coeffs(D_fab, Cw)
+        canopy_mode = "zonal" if args.porosity_zone != "full" else "full_porous"
+    use_cords = not bool(args.no_cords)
 
     mesh = closed_circular(pms.D0, pms.D0, gores=GORES, rings=RINGS, line_stride=STRIDE, shear_ratio=SHEAR)
     seed_pos = np.load(Path(args.seed).resolve(), allow_pickle=False)
@@ -1089,7 +1515,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
     geometry_quality(mesh)
     np.save(out_dir / "input_shape.npy", pos)
 
-    write_case_dicts(
+    geom_meta = write_case_dicts(
         case_dir,
         mesh,
         cores=args.cores,
@@ -1106,6 +1532,11 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         speed=args.speed,
         ras_model=args.ras_model,
         ramp_iters=args.ramp_iters,
+        canopy_mode=canopy_mode,
+        porosity_zone=args.porosity_zone,
+        zone_tau_split=args.zone_tau_split,
+        vent_ratio=args.vent_ratio,
+        use_cords=use_cords,
     )
 
     if args.dry_run:
@@ -1113,6 +1544,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "dry_run",
             "rc": 0,
             "mode": args.mode,
+            "canopy_mode": canopy_mode,
+            "cords_enabled": use_cords,
             "ras_model": args.ras_model,
             "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
@@ -1128,9 +1561,10 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "wake_d0": float(args.wake),
             "iters": int(args.iters),
             "cores": int(args.cores),
+            **geom_meta,
         }
         pms.atomic_write_json(out_dir / "porous_baffle_summary.json", summary)
-        print(f"[DRY-RUN] Prepared porousBafflePressure ({args.mode}) case in {case_dir}", flush=True)
+        print(f"[DRY-RUN] Prepared porousBafflePressure ({args.mode}/{canopy_mode}) case in {case_dir}", flush=True)
         return summary
 
     term_flag = {"triggered": False}
@@ -1149,7 +1583,9 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.monotonic()
     print(
-        f"[PB START] mode={args.mode} ras={args.ras_model} V={args.speed:g}m/s alpha={args.angle:g} deg | "
+        f"[PB START] mode={args.mode} canopy={canopy_mode} zone={args.porosity_zone} "
+        f"vent={args.vent_ratio:g} cords={int(use_cords)} ras={args.ras_model} "
+        f"V={args.speed:g}m/s alpha={args.angle:g} deg | "
         f"D_fab={D_fab:g} Cw={Cw:g} -> D_OF={D_of:.6g} I_OF={I_of:.6g} jump_relax={args.jump_relax:g} "
         f"eq_relax={args.eq_relax:g} mesh={args.mesh:g} wake={args.wake:g} iters={args.iters}",
         flush=True,
@@ -1168,6 +1604,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "timeout_sigterm" if term_flag["triggered"] else "failed",
             "rc": int(rc_rans),
             "mode": args.mode,
+            "canopy_mode": canopy_mode,
+            "cords_enabled": use_cords,
             "ras_model": args.ras_model,
             "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
@@ -1176,6 +1614,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "D_of": D_of,
             "I_of": I_of,
             "jump_relax": float(args.jump_relax),
+            **geom_meta,
             "checkmesh": qm,
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
@@ -1194,7 +1633,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         zsum, zbands = analyze_baffle_vtp(
             mesh, vtp_dir, angle_deg=args.angle, D_fab=D_fab, Cw=Cw, speed=args.speed
         )
-        cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed)
+        cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed) if use_cords else {"cord_cx": 0.0, "cord_cy": 0.0, "cord_mz": 0.0}
         flux_tail = parse_surface_field_tail(case_dir, "canopyFlux")
         pm_tail = parse_surface_field_tail(case_dir, "pMaster")
         ps_tail = parse_surface_field_tail(case_dir, "pSlave")
@@ -1203,7 +1642,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         cy_total = zsum["cy_canopy"] + cords["cord_cy"]
         mz_total = zsum["mz_canopy"] + cords["cord_mz"]
 
-        pms.atomic_write_json(out_dir / "porosity_zones.json", {"summary": zsum, "bands": zbands})
+        pms.atomic_write_json(out_dir / "porosity_zones.json", {"summary": zsum, "bands": zbands, "geometry": geom_meta})
         with (out_dir / "porosity_zones.csv").open("w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=list(zbands[0].keys()))
             w.writeheader()
@@ -1213,6 +1652,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "ok",
             "rc": 0,
             "mode": "rans",
+            "canopy_mode": canopy_mode,
+            "cords_enabled": use_cords,
             "ras_model": args.ras_model,
             "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
@@ -1234,6 +1675,13 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "cy_canopy": zsum["cy_canopy"],
             "mz_canopy": zsum["mz_canopy"],
             **cords,
+            "wetted_area_m2": zsum.get("wetted_area_m2"),
+            "porous_area_m2": zsum.get("porous_area_m2"),
+            "wall_area_m2": zsum.get("wall_area_m2"),
+            "cx_porous": zsum.get("cx_porous"),
+            "mz_porous": zsum.get("mz_porous"),
+            "cx_wall": zsum.get("cx_wall"),
+            "mz_wall": zsum.get("mz_wall"),
             "mean_Un_ms": zsum.get("mean_Un_ms"),
             "flux_m3s": zsum.get("flux_m3s"),
             "law_median_rel_err": zsum.get("law_median_rel_err"),
@@ -1243,6 +1691,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "cp_out_windward_rim": zsum.get("cp_out_windward_rim"),
             "dcp_windward_rim": zsum.get("dcp_windward_rim"),
             "dcp_mean": zsum.get("dcp_mean"),
+            **geom_meta,
             **flux_tail,
             **pm_tail,
             **ps_tail,
@@ -1269,6 +1718,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         max_dt=args.ddes_max_dt,
         outer=args.ddes_outer,
         non_ortho=args.ddes_non_ortho,
+        canopy_mode=canopy_mode,
     )
     rc_ddes = umf._run_bash(
         build_ddes_script(args.cores),
@@ -1282,6 +1732,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "status": "timeout_sigterm" if term_flag["triggered"] else "failed",
             "rc": int(rc_ddes),
             "mode": "ddes",
+            "canopy_mode": canopy_mode,
+            "cords_enabled": use_cords,
             "ras_model": args.ras_model,
             "speed_ms": float(args.speed),
             "angle_deg": float(args.angle),
@@ -1290,13 +1742,14 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
             "D_of": D_of,
             "I_of": I_of,
             "jump_relax": float(args.jump_relax),
+            **geom_meta,
             "checkmesh": qm,
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
         pms.atomic_write_json(out_dir / "porous_baffle_summary.json", summary)
         return summary
 
-    cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed)
+    cords = read_latest_cord_coeffs(case_dir, mesh, speed=args.speed) if use_cords else {"cord_cx": 0.0, "cord_cy": 0.0, "cord_mz": 0.0}
     ts_rows, drep = analyze_ddes_timeseries(
         case_dir,
         mesh,
@@ -1327,7 +1780,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
                 mesh, mdirs[-1], angle_deg=args.angle, D_fab=D_fab, Cw=Cw,
                 p_field=pf, u_field=uf, speed=args.speed,
             )
-            pms.atomic_write_json(out_dir / "porosity_zones.json", {"summary": zsum, "bands": zbands})
+            pms.atomic_write_json(out_dir / "porosity_zones.json", {"summary": zsum, "bands": zbands, "geometry": geom_meta})
             with (out_dir / "porosity_zones.csv").open("w", newline="", encoding="utf-8") as fh:
                 w = csv.DictWriter(fh, fieldnames=list(zbands[0].keys()))
                 w.writeheader()
@@ -1354,6 +1807,8 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         "status": "ok",
         "rc": 0,
         "mode": "ddes",
+        "canopy_mode": canopy_mode,
+        "cords_enabled": use_cords,
         "ras_model": args.ras_model,
         "speed_ms": float(args.speed),
         "angle_deg": float(args.angle),
@@ -1376,6 +1831,9 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         "ddes_strouhal": drep.get("dominant_strouhal"),
         "ddes_max_courant": drep.get("max_logged_Courant"),
         **cords,
+        "wetted_area_m2": zsum.get("wetted_area_m2"),
+        "porous_area_m2": zsum.get("porous_area_m2"),
+        "wall_area_m2": zsum.get("wall_area_m2"),
         "mean_Un_ms": zsum.get("mean_Un_ms", dtot.get("urans_mean_Un_ms")),
         "flux_m3s": zsum.get("flux_m3s", dtot.get("urans_flux_m3s")),
         "law_median_rel_err": zsum.get("law_median_rel_err"),
@@ -1385,6 +1843,7 @@ def run_porous_baffle(args: argparse.Namespace) -> dict[str, Any]:
         "cp_out_windward_rim": zsum.get("cp_out_windward_rim"),
         "dcp_windward_rim": zsum.get("dcp_windward_rim"),
         "dcp_mean": zsum.get("dcp_mean"),
+        **geom_meta,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
     pms.atomic_write_json(out_dir / "porous_baffle_summary.json", summary)
