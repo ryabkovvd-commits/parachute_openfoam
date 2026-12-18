@@ -1,4 +1,4 @@
-"""Unit and integration tests for the 24-task deep-analysis campaign and 40 MB mail archiver."""
+"""Unit and integration tests for the 40-task deep-analysis campaign and 40 MB mail archiver."""
 from __future__ import annotations
 
 import hashlib
@@ -141,6 +141,65 @@ class DeepDriversStagingTests(unittest.TestCase):
                     "--dry-run",
                 ]))
 
+            # 5) Zonal permeability (crown-only and rim-only) creates multi-region STL + cyclic & wall baffles
+            for zone in ("crown", "rim"):
+                work_z = root / f"pb_zone_{zone}"
+                s_z = pbd.run_porous_baffle(pbd.parse_args([
+                    "--work-dir", str(work_z),
+                    "--seed", str(seed_p),
+                    "--angle", "30",
+                    "--fabric", "33.2,28.65",
+                    "--porosity-zone", zone,
+                    "--cores", "72",
+                    "--dry-run",
+                ]))
+                self.assertEqual(s_z["canopy_mode"], "zonal")
+                self.assertEqual(s_z["porosity_zone"], zone)
+                self.assertTrue(s_z["multi_region"])
+                self.assertGreater(s_z["porous_stl_area_m2"], 0.5)
+                self.assertGreater(s_z["wall_stl_area_m2"], 0.5)
+                porous_stl = (work_z / "case" / "constant" / "triSurface" / "canopy_porous.stl").read_text(encoding="ascii")
+                wall_stl = (work_z / "case" / "constant" / "triSurface" / "canopy_wall.stl").read_text(encoding="ascii")
+                self.assertIn("solid canopy_porous", porous_stl)
+                self.assertIn("solid canopy_wall", wall_stl)
+                shm_z = (work_z / "case" / "system" / "snappyHexMeshDict").read_text(encoding="utf-8")
+                self.assertIn("canopyWallFaces", shm_z)
+                cb_z = (work_z / "case" / "system" / "createBafflesDict").read_text(encoding="utf-8")
+                self.assertIn("canopy_wall_slave", cb_z)
+                cd_z = (work_z / "case" / "system" / "controlDict").read_text(encoding="utf-8")
+                self.assertIn("master_wall", cd_z)
+                p_z = (work_z / "case" / "0.orig" / "p").read_text(encoding="utf-8")
+                self.assertIn("porousBafflePressure", p_z)
+                self.assertIn("canopy_wall { type zeroGradient; }", p_z)
+                u_z = (work_z / "case" / "0.orig" / "U").read_text(encoding="utf-8")
+                self.assertIn("canopy_wall { type noSlip; }", u_z)
+
+            # 6) Impermeable wall baffle + open apex vent (d_v/D0 = 0.14) and --no-cords ablation
+            work_v = root / "pb_vent"
+            s_v = pbd.run_porous_baffle(pbd.parse_args([
+                "--work-dir", str(work_v),
+                "--seed", str(seed_p),
+                "--angle", "30",
+                "--fabric", "0,0",
+                "--vent-ratio", "0.14",
+                "--no-cords",
+                "--cores", "72",
+                "--dry-run",
+            ]))
+            self.assertEqual(s_v["canopy_mode"], "impermeable")
+            self.assertFalse(s_v["cords_enabled"])
+            self.assertGreater(s_v["vent_ratio_actual"], 0.05)
+            self.assertGreater(s_v["vent_area_fraction"], 0.005)
+            self.assertFalse((work_v / "case" / "constant" / "fvOptions").exists())
+            cb_v = (work_v / "case" / "system" / "createBafflesDict").read_text(encoding="utf-8")
+            self.assertIn("type            wall;", cb_v)
+            self.assertNotIn("type            cyclic;", cb_v)
+            p_v = (work_v / "case" / "0.orig" / "p").read_text(encoding="utf-8")
+            self.assertIn("canopy { type zeroGradient; }", p_v)
+            self.assertNotIn("porousBafflePressure", p_v)
+            dp_v = (work_v / "case" / "system" / "decomposeParDict").read_text(encoding="utf-8")
+            self.assertIn("preserveBaffles", dp_v)
+
     def test_porous_baffle_fsi_dry_run_staging(self) -> None:
         _mesh, pos = _make_sample_canopy()
         with tempfile.TemporaryDirectory() as td:
@@ -148,16 +207,18 @@ class DeepDriversStagingTests(unittest.TestCase):
             seed_p = root / "seed_a30.npy"
             np.save(seed_p, pos)
             work = root / "pbfsi_case"
+            _, d60, cw60 = pms.scale_fabric_law(60.0)
             args = pbf.parse_args([
                 "--work-dir", str(work),
                 "--seed", str(seed_p),
                 "--angle", "30",
-                "--fabric", "33.2,28.65",
+                "--fabric", f"{d60:.6g},{cw60:.6g}",
                 "--mesh", "1.0",
                 "--iters", "1400",
                 "--passes", "14",
                 "--accel", "iqn_ils",
-                "--jump-relax", "0.02",
+                "--jump-relax", "0.006",
+                "--ramp-iters", "300",
                 "--max-step-disp", "0.08",
                 "--cores", "72",
                 "--dry-run",
@@ -166,11 +227,14 @@ class DeepDriversStagingTests(unittest.TestCase):
             self.assertEqual(summary["status"], "dry_run")
             self.assertEqual(summary["mode"], "pbfsi")
             self.assertEqual(summary["passes_requested"], 14)
+            self.assertEqual(summary["ramp_iters"], 300)
             self.assertTrue((work / "out" / "frames" / "pass00.npy").is_file())
             self.assertTrue((work / "out" / "fsi_summary.json").is_file())
             p0 = (work / "case" / "0.orig" / "p").read_text(encoding="utf-8")
             self.assertIn("porousBafflePressure", p0)
-            self.assertIn("relax           0.02;", p0)
+            self.assertIn("relax           0.006;", p0)
+            self.assertIn("table (", p0)
+            self.assertIn("(300 ", p0)
             self.assertTrue((work / "case" / "system" / "createBafflesDict").is_file())
 
     def test_unsteady_morph_fsi_ddes_staging(self) -> None:
@@ -214,24 +278,36 @@ class DeepDriversStagingTests(unittest.TestCase):
 
 
 class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
-    def test_24_task_matrix_blocks_scaling_and_commands(self) -> None:
+    def test_40_task_matrix_blocks_scaling_and_commands(self) -> None:
         tasks = das.build_deep_tasks()
-        self.assertEqual(len(tasks), 24)
-        self.assertEqual([t.index for t in tasks], list(range(24)))
-        self.assertEqual(len({t.task_id for t in tasks}), 24)
+        self.assertEqual(len(tasks), 40)
+        self.assertEqual([t.index for t in tasks], list(range(40)))
+        self.assertEqual(len({t.task_id for t in tasks}), 40)
+        self.assertEqual(das.DEEP_ANGLES, (0, 10, 20, 30, 45, 50, 60))
 
         by_group = {}
         for t in tasks:
             by_group[t.group] = by_group.get(t.group, 0) + 1
         self.assertEqual(
             by_group,
-            {"cfm": 6, "polar": 6, "verif": 4, "ddes": 3, "pbfsi": 3, "ufsi_ddes": 2},
+            {
+                "cfm": 6,
+                "polar": 6,
+                "verif": 4,
+                "ddes": 3,
+                "pbfsi": 3,
+                "ufsi_ddes": 2,
+                "ext_env": 9,
+                "pbfsi_ext": 2,
+                "geom_zone": 5,
+            },
         )
 
         # Verify exact Rysev permeability scaling across all fabric tasks
         cfm_block = [t.target_cfm for t in tasks if t.group == "cfm"]
         self.assertEqual(cfm_block, [20.0, 30.0, 60.0, 90.0, 180.0, 400.0])
         for t in tasks:
+            self.assertIn(t.angle_deg, das.DEEP_ANGLES)
             if t.canopy_model == "fabric":
                 self.assertIsNotNone(t.D)
                 self.assertIsNotNone(t.Cw)
@@ -259,12 +335,36 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
                     self.assertIn("0.45", cmd)
                 if t.task_id == "pb_vel_v10_p274_a30":
                     self.assertIn("10", cmd)
+                if t.task_id == "pb_vel_v06_p274_a30":
+                    self.assertIn("6", cmd)
+                if t.task_id == "pb_vel_v50_p274_a30":
+                    self.assertIn("50", cmd)
                 if t.task_id == "pb_gci_m150_a30":
                     self.assertIn("1.5", cmd)
+                if t.task_id == "pb_nocords_p274_a30":
+                    self.assertIn("--no-cords", cmd)
+                else:
+                    self.assertNotIn("--no-cords", cmd)
+                if t.task_id == "ddes_imp_a00":
+                    self.assertIn("0,0", cmd)
+                    self.assertIn("ddes", cmd)
+                if t.task_id == "pb_zone_crown_p274_a30":
+                    self.assertIn("--porosity-zone", cmd)
+                    self.assertIn("crown", cmd)
+                if t.task_id == "pb_zone_rim_p274_a30":
+                    self.assertIn("--porosity-zone", cmd)
+                    self.assertIn("rim", cmd)
+                if t.task_id == "pb_vent_014_a30":
+                    self.assertIn("--vent-ratio", cmd)
+                    self.assertIn("0.14", cmd)
+                    self.assertIn("0,0", cmd)
             elif t.driver == "pbfsi":
                 self.assertTrue(any("porous_baffle_fsi.py" in c for c in cmd))
                 self.assertIn("--passes", cmd)
                 self.assertIn("--max-step-disp", cmd)
+                if t.task_id == "pbfsi_p060_a30":
+                    self.assertIn("--ramp-iters", cmd)
+                    self.assertIn("300", cmd)
             else:
                 self.assertTrue(any("unsteady_morph_fsi.py" in c for c in cmd))
                 self.assertIn("--morph-mode", cmd)
@@ -277,6 +377,7 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
         for tid, grp, drv in (
             ("pb_cfm_p030_a30", "cfm", "pb"),
             ("pb_cfm_p020_a30", "cfm", "pb"),
+            ("pb_zone_crown_p274_a30", "geom_zone", "pb"),
             ("pbfsi_p274_a30", "pbfsi", "pbfsi"),
             ("ufsi_ddes_imp_a00", "ufsi_ddes", "ufsi2"),
         ):
@@ -291,6 +392,9 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
             sp.mkdir(parents=True)
             (sp / "master.vtp").write_text("<VTKFile/>", encoding="utf-8")
             (sp / "slave.vtp").write_text("<VTKFile/>", encoding="utf-8")
+            if tid == "pb_zone_crown_p274_a30":
+                (sp / "master_wall.vtp").write_text("<VTKFile/>", encoding="utf-8")
+                (sp / "slave_wall.vtp").write_text("<VTKFile/>", encoding="utf-8")
             (cdir / "task_meta.json").write_text(
                 json.dumps({"status": "ok", "rc": 0, "group": grp, "driver": drv}), encoding="utf-8"
             )
@@ -359,8 +463,9 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
                 inner_p.write_bytes(inner_bytes)
                 with tarfile.open(inner_p, "r:gz") as tf:
                     members = set(tf.getnames())
-            # Whitelisted VTPs kept (pb_cfm_p030_a30 and pbfsi_p274_a30 final_vtp); non-whitelisted excluded
+            # Whitelisted VTPs kept (pb_cfm_p030_a30, pb_zone_crown_p274_a30 master+wall, pbfsi_p274_a30 final_vtp)
             self.assertTrue(any("pb_cfm_p030_a30" in m and m.endswith("master.vtp") for m in members))
+            self.assertTrue(any("pb_zone_crown_p274_a30" in m and m.endswith("master_wall.vtp") for m in members))
             self.assertTrue(any("pbfsi_p274_a30" in m and "final_vtp/master.vtp" in m for m in members))
             self.assertFalse(any("pb_cfm_p020_a30" in m and m.endswith("master.vtp") for m in members))
             self.assertFalse(any("ufsi_ddes_imp_a00" in m and m.endswith("master.vtp") for m in members))
@@ -433,7 +538,7 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
         self.assertIn("#SBATCH -p compute1", txt)
         self.assertIn("#SBATCH -N 1", txt)
         self.assertIn("#SBATCH -n 72", txt)
-        self.assertIn("#SBATCH --array=0-23%3", txt)
+        self.assertIn("#SBATCH --array=0-39%3", txt)
         self.assertIn("#SBATCH -t 2-00:00:00", txt)
         self.assertIn("#SBATCH --signal=B:TERM@300", txt)
         code_only = "\n".join(ln for ln in txt.splitlines() if not ln.lstrip().startswith("#"))
