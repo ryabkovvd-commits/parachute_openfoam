@@ -3,15 +3,15 @@
 #SBATCH -p compute1
 #SBATCH -N 1
 #SBATCH -n 72
-#SBATCH --array=0-23%3
+#SBATCH --array=0-39%3
 #SBATCH -t 2-00:00:00
 #SBATCH --signal=B:TERM@300
 #SBATCH -o %x-%A_%a.out
 #
-# Launch the ENTIRE 24-task deep-analysis campaign with ONE `sbatch`:
+# Launch the ENTIRE 40-task deep-analysis campaign with ONE `sbatch`:
 #   Block 1 (0..5,   cfm)       : Full permeability bifurcation curve on porousBafflePressure
 #                                 RANS (30 deg, m=1.25): 20, 30, 60, 90, 180, 400 CFM
-#   Block 2 (6..11,  polar)     : Complete 0..45 deg polars on porousBafflePressure RANS:
+#   Block 2 (6..11,  polar)     : Angular polars on porousBafflePressure RANS:
 #                                 120 CFM (10, 20, 45 deg) and 274 CFM 56011P (10, 20, 45 deg)
 #   Block 3 (12..15, verif)     : 3-grid Roache GCI (m=1.00, m=1.50), realizableKE closure,
 #                                 and V=10 m/s Darcy-Forchheimer nonlinearity test (274 CFM, 30 deg)
@@ -21,6 +21,12 @@
 #                                 porousBafflePressure (120 CFM 30 deg, 274 CFM 0 & 30 deg; 14 passes)
 #   Block 6 (22..23, ufsi_ddes) : Moving-mesh unsteady FSI with kOmegaSSTDDES wake=2.0 D0
 #                                 (impermeable 0 deg T=2.0 s, 30 deg T=1.5 s)
+#   Block 7 (24..32, ext_env)   : Extended flight envelope & controls: 120 CFM 0/50/60 deg,
+#                                 274 CFM 50/60 deg, V=6 & 50 m/s, no-cords ablation (274 CFM 30 deg),
+#                                 and impermeable 0 deg kOmegaSSTDDES reference
+#   Block 8 (33..34, pbfsi_ext) : Extended remeshing FSI: 60 CFM 30 deg (ramp=300) and 274 CFM 45 deg
+#   Block 9 (35..39, geom_zone) : Causal zonal permeability (crown-only vs rim-only 274 CFM 30 deg)
+#                                 and impermeable open apex vent d_v/D0=0.08 (30 deg), 0.14 (30 & 0 deg)
 #
 # Strictly capped at <= 3 nodes x 72 cores (216 cores max); each task gets up to 48 h.
 # The final finishing task automatically aggregates deep_analysis_summary.{csv,json,md},

@@ -74,6 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--iters", type=int, default=1400, help="simpleFoam iterations per pass")
     ap.add_argument("--eq-relax", type=float, default=0.5)
     ap.add_argument("--jump-relax", type=float, default=0.02, help="porousBafflePressure relax in 0/p")
+    ap.add_argument("--ramp-iters", type=int, default=0, help="Optional Function1 table log-ramp iterations per pass for stiff low-CFM fabrics")
     ap.add_argument("--non-ortho", type=int, default=2)
     ap.add_argument("--passes", type=int, default=14, help="Maximum FSI passes")
     ap.add_argument("--min-passes", type=int, default=8, help="Minimum passes before early convergence stop")
@@ -109,6 +110,8 @@ def run_porous_baffle_fsi(args: argparse.Namespace) -> dict[str, Any]:
     fs = pbd.flow_scales(args.speed)
     if int(args.passes) < 1:
         raise ValueError(f"--passes must be >= 1, got {args.passes!r}")
+    if int(args.ramp_iters) < 0 or (int(args.ramp_iters) > 0 and int(args.ramp_iters) >= int(args.iters)):
+        raise ValueError(f"--ramp-iters ({args.ramp_iters}) must be 0 or < --iters ({args.iters})")
 
     mesh = closed_circular(
         pms.D0, pms.D0, gores=pbd.GORES, rings=pbd.RINGS, line_stride=pbd.STRIDE, shear_ratio=pbd.SHEAR
@@ -138,6 +141,7 @@ def run_porous_baffle_fsi(args: argparse.Namespace) -> dict[str, Any]:
             stl_subdivide=2,
             speed=args.speed,
             ras_model=args.ras_model,
+            ramp_iters=args.ramp_iters,
         )
         summary = {
             "status": "dry_run",
@@ -157,6 +161,7 @@ def run_porous_baffle_fsi(args: argparse.Namespace) -> dict[str, Any]:
             "accel": args.accel,
             "jump_relax": float(args.jump_relax),
             "eq_relax": float(args.eq_relax),
+            "ramp_iters": int(args.ramp_iters),
             "max_step_disp_m": float(args.max_step_disp),
             "cores": int(args.cores),
         }
@@ -247,6 +252,7 @@ def run_porous_baffle_fsi(args: argparse.Namespace) -> dict[str, Any]:
                 stl_subdivide=12,
                 speed=args.speed,
                 ras_model=args.ras_model,
+                ramp_iters=args.ramp_iters,
             )
             rc_cfd = umf._run_bash(
                 pbd.build_rans_script(args.cores, args.iters, prepare_ddes_start=False),
@@ -458,6 +464,7 @@ def run_porous_baffle_fsi(args: argparse.Namespace) -> dict[str, Any]:
         "length": length,
         "mesh_factor": float(args.mesh),
         "iters_per_pass": int(args.iters),
+        "ramp_iters": int(args.ramp_iters),
         "accel": args.accel,
         "passes_requested": int(args.passes),
         "passes_completed": len(history),
