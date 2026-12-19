@@ -31,7 +31,7 @@
 # Strictly capped at <= 3 nodes x 72 cores (216 cores max); each task gets up to 48 h.
 # The final finishing task automatically aggregates deep_analysis_summary.{csv,json,md},
 # deep_analysis_zones_summary.csv, deep_analysis_pbfsi_passes.csv, deep_analysis_ufsi_segments.csv
-# and builds mail-ready outer .zip archive(s) (<= 40 MB each, SHA256SUMS*.txt inside)
+# and builds mail-ready outer .zip archive(s) (<= 35 MB each, 34.0 MB parts, SHA256SUMS*.txt inside)
 # in transfer_deep_analysis_<JOBID>/.
 #
 # Works WITHOUT `chmod +x` and WITHOUT `git pull` (after unpacking branch ZIP on cluster).
@@ -76,8 +76,8 @@
 #   UFSI_IQN_MAX_RATIO=1.0
 #   PACK_INCLUDE_VTP=1
 #   PACK_INCLUDE_ALL_VTP=0
-#   MAIL_LIMIT_BYTES=39500000
-#   MAIL_PART_BYTES=39000000
+#   MAIL_LIMIT_BYTES=34500000
+#   MAIL_PART_BYTES=34000000
 set -euo pipefail
 B=${NOS6_REPO:-${SLURM_SUBMIT_DIR:-$(pwd)}}
 test -f "$B/coupled/porous_baffle_driver.py"

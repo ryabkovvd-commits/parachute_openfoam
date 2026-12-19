@@ -1,4 +1,4 @@
-"""Unit and integration tests for the 40-task deep-analysis campaign and 40 MB mail archiver."""
+"""Unit and integration tests for the 40-task deep-analysis campaign and 34 MB mail archiver."""
 from __future__ import annotations
 
 import hashlib
@@ -441,11 +441,11 @@ class DeepAnalysisMatrixAndArchiveTests(unittest.TestCase):
             )
         return study_root
 
-    def test_40mb_limits_pruning_locking_and_multipart_sha256(self) -> None:
-        # Verify updated 40 MB mail archive ceiling
-        self.assertEqual(das.DEFAULT_LIMIT_BYTES, 39_500_000)
-        self.assertEqual(das.DEFAULT_PART_BYTES, 39_000_000)
-        self.assertLess(das.DEFAULT_LIMIT_BYTES, 40_000_000)
+    def test_34mb_limits_pruning_locking_and_multipart_sha256(self) -> None:
+        # Verify empirically confirmed 35 MB mail ceiling (34.5 MB single / 34.0 MB parts)
+        self.assertEqual(das.DEFAULT_LIMIT_BYTES, 34_500_000)
+        self.assertEqual(das.DEFAULT_PART_BYTES, 34_000_000)
+        self.assertLess(das.DEFAULT_LIMIT_BYTES, 35_000_000)
         self.assertLessEqual(das.DEFAULT_PART_BYTES, das.DEFAULT_LIMIT_BYTES)
 
         with tempfile.TemporaryDirectory() as td:
