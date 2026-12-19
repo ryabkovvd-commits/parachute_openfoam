@@ -42,7 +42,7 @@ covering nine complementary research blocks without duplicating completed 9590 /
 
 Automatically aggregates deep_analysis_summary.{csv,json,md}, deep_analysis_zones_summary.csv,
 deep_analysis_pbfsi_passes.csv, deep_analysis_ufsi_segments.csv and packs mail-ready outer
-.zip archive(s) (<= 40 MB each, SHA256SUMS*.txt inside) in transfer_deep_analysis_<JOBID>/
+.zip archive(s) (<= 35 MB each, 34.0 MB parts, SHA256SUMS*.txt inside) in transfer_deep_analysis_<JOBID>/
 under an atomic POSIX mkdir lock + squeue fallback.
 """
 from __future__ import annotations
@@ -79,10 +79,10 @@ STUDY_DIR_NAME = "deep_analysis"
 TAG_PREFIX = "deep_analysis"
 DEEP_ANGLES: tuple[int, ...] = (0, 10, 20, 30, 45, 50, 60)
 
-# Updated mail-transfer ceiling: <= 40.0 MB per outer .zip (39.5 MB / 39.0 MB parts leave headroom
-# for SHA256SUMS*.txt and ZIP headers).
-DEFAULT_LIMIT_BYTES = 39_500_000
-DEFAULT_PART_BYTES = 39_000_000
+# Verified mail-transfer ceiling (2026-12-19): <= 35.0 MB per outer .zip (39 MB rejected;
+# 34.5 MB single / 34.0 MB parts passed cleanly with headroom for SHA256SUMS*.txt and ZIP headers).
+DEFAULT_LIMIT_BYTES = 34_500_000
+DEFAULT_PART_BYTES = 34_000_000
 
 DEFAULT_PB_RANS_ITERS = 2400
 DEFAULT_PB_DDES_WARMUP_ITERS = 600
@@ -1257,7 +1257,7 @@ def build_deep_archive(
     include_vtp: bool = True,
     include_all_vtp: bool = False,
 ) -> list[Path]:
-    """Collect summaries, sacct, CHAIN_STATUS, and pack mail-ready outer .zip <= 40 MB."""
+    """Collect summaries, sacct, CHAIN_STATUS, and pack mail-ready outer .zip <= 35 MB."""
     collect_deep_study(study_root)
     state_dir = study_root / ".state"
     vtp_task_ids = {t.task_id for t in build_deep_tasks() if t.pack_vtp_default}
@@ -1440,7 +1440,7 @@ def build_deep_archive(
         print(f"\n=== AUTO-ARCHIVE READY ({tag}) ===", flush=True)
         print(f"Packed files : {len(sorted_files)} (inner {inner_name}: {inner_size:,} B, sha256={inner_sha})", flush=True)
         print(f"Output dir   : {out_dir}", flush=True)
-        print("Do NOT unpack outer .zip on work PC; email each .zip (<= 40 MB) as a single attachment.", flush=True)
+        print("Do NOT unpack outer .zip on work PC; email each .zip (<= 35 MB) as a single attachment.", flush=True)
         for zp in final_paths:
             print(f"  {zp.relative_to(repo)}  ({zp.stat().st_size:,} B = {zp.stat().st_size/1e6:.2f} MB)  sha256={pms.sha256_file(zp)}", flush=True)
         return final_paths
